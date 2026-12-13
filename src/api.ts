@@ -1,0 +1,187 @@
+export const reasons = [
+  { id: 'missing-food', label: 'Не привезли блюдо или напиток', kind: 'food' },
+  { id: 'missing-extra', label: 'Не хватает соуса, добавки или приборов', kind: 'extra' },
+  { id: 'wrong', label: 'Привезли не то', kind: 'any' },
+  { id: 'damaged', label: 'Блюдо или упаковка повреждены', kind: 'any' },
+  { id: 'cold', label: 'Блюдо остыло', kind: 'food' },
+  { id: 'quality', label: 'Проблема со вкусом или качеством', kind: 'food' },
+  { id: 'other', label: 'Другая проблема', kind: 'any' },
+  { id: 'late', label: 'Опоздали', kind: 'any' },
+] as const
+
+export type Reason = typeof reasons[number]['id']
+export function complaintCommentRequired(ids: Reason[]) {
+  if (ids.includes('quality')) return 'Опишите, что именно было не так со вкусом или качеством блюда.'
+  if (ids.includes('other')) return 'Опишите, что случилось, или уберите пункт «Другая проблема».'
+}
+export type Item = {
+  id: string
+  name: string
+  quantity: number
+  price: number
+  kind: 'food' | 'extra'
+  compensationGroup?: 'sauce' | 'utensils'
+}
+export const reasonLabel = (id: Reason) => reasons.find(reason => reason.id === id)?.label ?? id
+export function requiredPhotoInstruction(ids: Reason[]) {
+  const wrong = ids.includes('wrong')
+  const damaged = ids.includes('damaged')
+  if (wrong && damaged) return 'Добавьте фото того, что привезли вместо заказа, и фото повреждения.'
+  if (wrong) return 'Добавьте фото того, что привезли вместо заказа, чтобы ресторан мог проверить ошибку.'
+  if (damaged) return 'Добавьте фото повреждённого блюда или упаковки, чтобы ресторан мог проверить повреждение.'
+}
+
+export function incompatible(left: Reason, right: Reason) {
+  if (left === right || left === 'other' || right === 'other' || left === 'late' || right === 'late') return false
+  const unavailable = (id: Reason) => id === 'missing-food' || id === 'missing-extra' || id === 'wrong'
+  return unavailable(left) || unavailable(right)
+}
+export type DeliveryTimeline = {
+  readyAt?: string
+  pickedUpAt?: string
+  deliveredAt?: string
+  promisedBy?: string
+}
+export type DeliveryTimingCheck = {
+  waitForCourierMinutes: number | null
+  inTransitMinutes: number | null
+  readyToDeliveredMinutes: number | null
+  lateByMinutes: number | null
+}
+export type Order = { number: string; restaurant: string; items: Item[]; deliveryTimeline?: DeliveryTimeline; mapReviewUrl?: string }
+export type Ratings = { order?: number; delivery?: number; items: Record<string, number> }
+export type Report = {
+  reasons: Reason[]
+  lines: { reason: Reason; itemId: string; quantity: number }[]
+  wholeOrder: boolean
+  comment: string
+  photos: { name: string; data: string }[]
+  needsReview: boolean
+}
+export type Option = {
+  id: 'bonus' | 'refund' | 'delivery' | 'review' | 'feedback' | 'review-delivery' | 'review-bonus' | 'review-offers'
+  title: string
+  detail: string
+  result: string
+}
+export type RedeliveryStatus = 'created' | 'searching' | 'waiting' | 'assigned' | 'on-way' | 'delayed' | 'delivered'
+export type ReviewStatus = 'approved' | 'photo-requested' | 'declined' | 'offers-ready'
+export type NetworkRisk = { ownCompensations: number; partnerCompensations: number; confirmedAbuse: number }
+export const redeliveryStatuses: Record<RedeliveryStatus, { title: string; message: string; next?: RedeliveryStatus }> = {
+  created: { title: 'Довоз оформлен', message: 'Привезём выбранные позиции за 25–35 минут на адрес заказа.', next: 'assigned' },
+  searching: { title: 'Подбираем курьера', message: 'Довоз оформлен. Привезём выбранные позиции в течение 25–35 минут.', next: 'assigned' },
+  waiting: { title: 'Курьер пока не назначен', message: 'Можно подождать курьера или выбрать баллы вместо довоза.', next: 'assigned' },
+  assigned: { title: 'Курьер назначен', message: 'Курьер Алексей заберёт заказ. Привезём на адрес заказа в течение 20–25 минут.', next: 'on-way' },
+  'on-way': { title: 'Курьер в пути', message: 'Курьер Алексей забрал заказ. Ожидайте его в течение 10–15 минут.', next: 'delivered' },
+  delayed: { title: 'Довоз задерживается', message: 'Курьер Алексей в пути. Ожидайте его в течение 15–20 минут.', next: 'delivered' },
+  delivered: { title: 'Довоз доставлен', message: 'Курьер доставил выбранные позиции на адрес заказа.' },
+}
+export type Resolution = {
+  number: string
+  option: Option
+  lines: { reason: Reason; item: string; quantity: number; receivedItem?: string }[]
+  wholeOrder: boolean
+  deliveryTimingCheck?: DeliveryTimingCheck
+  reasons?: Reason[]
+  reviewOutcome?: { status?: ReviewStatus; message: string }
+  reviewPreferences?: { photoAttached: boolean; points: number; preferred: 'delivery' | 'bonus' | 'callback' | 'offers' }
+  reviewPhotoReceived?: boolean
+  redeliveryStatus?: RedeliveryStatus
+  redeliveryBonus?: boolean
+  redeliveryMealPoints?: number
+  originalLatenessBonus?: boolean
+  acceptedAt?: string
+  updatedAt?: string
+  dueAt?: string
+  calledAt?: string
+  callNote?: string
+  missedCallCount?: number
+  waitText?: string
+  networkRisk?: NetworkRisk
+  assignee?: string
+  comment?: string
+  photos?: Report['photos']
+  permitted?: { bonus: boolean; refund?: boolean; delivery: boolean; callback: boolean; requestPhoto: boolean }
+  delayPoints?: number
+  latenessPoints?: number
+  needsManager?: boolean
+  refundAmount?: number
+  refundReceived?: boolean
+  pilotGroup?: PilotGroup
+}
+export function canRequestReviewPhoto(resolution: Resolution) {
+  if (resolution.permitted) return resolution.permitted.requestPhoto && !resolution.reviewPhotoReceived
+  return (resolution.reasons ?? []).some(id => id === 'quality' || id === 'other') &&
+    !requiredPhotoInstruction(resolution.reasons ?? []) &&
+    !resolution.reviewPreferences?.photoAttached && !resolution.reviewPhotoReceived
+}
+export type OrderView = { order: Order; ratings?: Ratings; resolution?: Resolution; settings?: RestaurantSettings; participating?: boolean; loyalty?: boolean; smsReady?: boolean; pointId?: PointId; synthetic?: boolean; restaurantContactPhone?: string }
+export type PilotObservation = {
+  pointId: PointId
+  pilotGroup: PilotGroup
+  date: string
+  delivered: number
+  guestId: string
+  repeatOrders: { id: string; date: string; pointId: PointId; revenue: number; variableCost: number }[]
+  cost: { compensation: number; redelivery: number; staffMinutes: number }
+}
+export type RestaurantOverview = { state: RestaurantState; current: OrderView; archive: OrderView[]; pilot: PilotObservation[] }
+export type RuleTestInput = { reason: Reason; itemId?: string; quantity: number; delay: number; photo: boolean; wholeOrder: boolean; settings: RestaurantSettings }
+
+const base = new URL(import.meta.env.BASE_URL, document.baseURI)
+base.hash = ''
+base.search = ''
+const endpoint = import.meta.env.VITE_API_BASE_URL ?? 'api/demo/'
+export const apiUrl = new URL(endpoint.replace(/\/?$/, '/'), base).href
+const token = new URLSearchParams(location.search).get('token') ?? (import.meta.env.VITE_API_BASE_URL ? '' : 'demo-order')
+
+export class ApiError extends Error {
+  constructor(public status: number, public detail?: string) { super('Запрос не выполнен') }
+}
+
+let transport: typeof fetch = (input, init) => fetch(input, init)
+
+export function setDemoTransport(demoFetch: typeof fetch) {
+  transport = demoFetch
+}
+
+async function request<T>(path: string, method = 'GET', body?: unknown, key?: string): Promise<T> {
+  const response = await transport(apiUrl + path, {
+    method,
+    headers: {
+      Authorization: 'Bearer ' + token,
+      ...(body !== undefined && { 'Content-Type': 'application/json' }),
+      ...(key && { 'Idempotency-Key': key }),
+    },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  })
+  if (!response.ok) {
+    const problem = await response.json().catch(() => null) as { detail?: unknown } | null
+    throw new ApiError(response.status, typeof problem?.detail === 'string' ? problem.detail : undefined)
+  }
+  return response.json()
+}
+
+export const api = {
+  order: () => request<OrderView>('order'),
+  rate: (ratings: Ratings, key: string) => request<Ratings>('rating', 'PUT', ratings, key),
+  options: (report: Report) => request<Option[]>('options', 'POST', report),
+  resolve: (report: Report, optionId: Option['id'], key: string) =>
+    request<Resolution>('resolution', 'POST', { report, optionId }, key),
+  uploadReviewPhoto: (photo: Report['photos'][number]) =>
+    request<Resolution>('resolution/photo', 'PUT', { photo }),
+  claimRedeliveryBonus: () => request<Resolution>('resolution/redelivery-bonus', 'PUT', {}),
+  chooseReviewOffer: (choice: 'bonus' | 'callback' | 'delivery' | 'refund') =>
+    request<Resolution>('resolution/review-offer', 'PUT', { choice }),
+  restaurant: () => request<RestaurantOverview>('restaurant'),
+  connectRestaurant: (key: string) => request<RestaurantState>('restaurant/connect', 'POST', { key }),
+  connectSms: (key: string) => request<RestaurantState>('restaurant/sms', 'PUT', { key }),
+  saveRestaurant: (state: RestaurantState) => request<RestaurantState>('restaurant', 'PUT', state),
+  testRestaurantRule: (sample: RuleTestInput) =>
+    request<{ options: Option[]; detail: string; timing: DeliveryTimingCheck }>('restaurant/test', 'POST', sample),
+  clearGuestHistory: () => request<RestaurantOverview>('restaurant/clear-guest-history', 'POST', {}),
+  resetSampleCases: () => request<RestaurantOverview>('restaurant/reset-sample-cases', 'POST', {}),
+  restaurantAction: (action: 'assign' | 'called' | 'call-missed' | ReviewStatus | 'delivery' | 'redelivery' | 'sample-photo' | 'risk-decline', detail?: string, manager = false, points?: number, caseId?: string) =>
+    request<RestaurantOverview>('restaurant/action', 'POST', { action, detail, manager, points, caseId }),
+}
+import type { PilotGroup, PointId, RestaurantSettings, RestaurantState } from './restaurant-settings'
