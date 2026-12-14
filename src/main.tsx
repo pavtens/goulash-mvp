@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ChangeEvent, type CSSProperties } from 'react'
 import { createRoot } from 'react-dom/client'
-import { api, ApiError, canRequestReviewPhoto, complaintCommentRequired, incompatible, reasonLabel, reasons, redeliveryStatuses, setDemoTransport, type Option, type OrderView, type Ratings, type Reason, type RedeliveryStatus, type Report, type Resolution, type ReviewStatus } from './api'
+import { api, ApiError, canRequestClarificationPhoto, canRequestReviewPhoto, complaintCommentRequired, incompatible, isRevisionRequest, reasonLabel, reasons, redeliveryItems, redeliveryStatuses, setDemoTransport, type Option, type OrderView, type Ratings, type Reason, type RedeliveryStatus, type Report, type Resolution, type ReviewStatus } from './api'
 import { demoStorageKeys, guestWaitText, initialSettings, restaurantPhotoInstruction } from './restaurant-settings'
 import { RestaurantApp } from './restaurant'
 import './styles.css'
@@ -37,17 +37,56 @@ function Stars({ label, value, onChange }: { label: string; value?: number; onCh
 
 function photoData(file: File): Promise<Report['photos'][number]> {
   return new Promise((resolve, reject) => {
-    const reader = new FileReader()
-    reader.onerror = reject
-    reader.onload = () => resolve({ name: file.name, data: String(reader.result) })
-    reader.readAsDataURL(file)
+    const url = URL.createObjectURL(file)
+    const image = new Image()
+    image.onerror = () => { URL.revokeObjectURL(url); reject(new Error('Фото не открылось')) }
+    image.onload = () => {
+      try {
+        const scale = Math.min(1, 800 / Math.max(image.naturalWidth, image.naturalHeight))
+        const canvas = document.createElement('canvas')
+        canvas.width = Math.max(1, Math.round(image.naturalWidth * scale))
+        canvas.height = Math.max(1, Math.round(image.naturalHeight * scale))
+        const context = canvas.getContext('2d')
+        if (!context) throw new Error('Не удалось подготовить фото')
+        context.fillStyle = '#fff'
+        context.fillRect(0, 0, canvas.width, canvas.height)
+        context.drawImage(image, 0, 0, canvas.width, canvas.height)
+        let data = canvas.toDataURL('image/jpeg', 0.72)
+        if (data.length > 220000) data = canvas.toDataURL('image/jpeg', 0.46)
+        if (!data.startsWith('data:image/jpeg') || data.length > 320000) throw new Error('Фото не удалось уменьшить')
+        resolve({ name: file.name.replace(/\.[^.]+$/, '') + '.jpeg', data })
+      } catch (issue) { reject(issue) }
+      finally { URL.revokeObjectURL(url) }
+    }
+    image.src = url
   })
+}
+
+function isSupportedPhoto(file: File) {
+  return photoTypes.includes(file.type) || (!file.type && /\.(jpe?g|png|webp)$/i.test(file.name))
+}
+
+function requestKey() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('')
+}
+
+function PhotoPicker({ onChange, disabled, multiple = false, required = false }: {
+  onChange: (event: ChangeEvent<HTMLInputElement>) => void
+  disabled: boolean
+  multiple?: boolean
+  required?: boolean
+}) {
+  return <label className="photo-picker outline">
+    <span>{multiple ? 'Выбрать фотографии' : 'Выбрать фото'}</span>
+    <input type="file" aria-label="Выбрать фото" aria-required={required} accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp"
+      multiple={multiple} disabled={disabled} onChange={onChange} />
+  </label>
 }
 
 function App({ resetDemo, restoreDemo, updateDemoReview, updateDemoRedelivery }: {
   resetDemo?: () => void
   restoreDemo?: (view: OrderView) => void
-  updateDemoReview?: (status: ReviewStatus | 'delivery') => OrderView
+  updateDemoReview?: (status: ReviewStatus | 'delivery', detail?: string) => OrderView
   updateDemoRedelivery?: (status: RedeliveryStatus) => OrderView
 }) {
   const [appMode, setAppMode] = useState(() => new URLSearchParams(location.search).get('view') === 'app')
@@ -59,6 +98,9 @@ function App({ resetDemo, restoreDemo, updateDemoReview, updateDemoRedelivery }:
   const [wholeOrder, setWholeOrder] = useState(false)
   const [comment, setComment] = useState('')
   const [photos, setPhotos] = useState<Report['photos']>([])
+  const [revisionPhotos, setRevisionPhotos] = useState<Report['photos']>([])
+  const [revisionComment, setRevisionComment] = useState('')
+  const [revisionItems, setRevisionItems] = useState<string[]>([])
   const [photoError, setPhotoError] = useState('')
   const [options, setOptions] = useState<Option[]>([])
   const [optionId, setOptionId] = useState<Option['id']>()
@@ -93,9 +135,10 @@ function App({ resetDemo, restoreDemo, updateDemoReview, updateDemoRedelivery }:
   const callbackPending = result?.option.id === 'review' && !result.reviewOutcome && !result.calledAt &&
     (result.reviewPreferences?.preferred ?? 'callback') === 'callback'
   const showPhotos = selected.some(id => settings.rules[id].photo !== 'none')
+  const noticeChannels = result?.policy?.channels ?? settings.channels
   const notificationText = appMode
-    ? settings.channels.includes('push') && 'Пришлём уведомление.'
-    : smsReady && settings.channels.includes('sms') && 'Пришлём уведомление по SMS.'
+    ? noticeChannels.includes('push') && 'Пришлём уведомление.'
+    : smsReady && noticeChannels.includes('sms') && 'Пришлём уведомление по SMS.'
   const waitingForUpdate = Boolean(
     (redelivery && redeliveryStatus !== 'delivered') ||
     (result?.option.id === 'review' && !result.reviewOutcome && !callbackPending),
@@ -125,7 +168,7 @@ function App({ resetDemo, restoreDemo, updateDemoReview, updateDemoRedelivery }:
   const report: Report = {
     reasons: selected,
     lines: selectedReasons.flatMap(reason => {
-      if (reason.id === 'other' || reason.id === 'late' || (reason.id === 'wrong' && wholeOrder)) return []
+      if (reason.id === 'late' || (reason.id === 'wrong' && wholeOrder)) return []
       return (order?.items ?? []).flatMap(item => {
         const quantity = quantities[reason.id + ':' + item.id] ?? 0
         return quantity ? [{ reason: reason.id, itemId: item.id, quantity }] : []
@@ -250,7 +293,7 @@ function App({ resetDemo, restoreDemo, updateDemoReview, updateDemoRedelivery }:
     const file = event.target.files?.[0]
     event.target.value = ''
     if (!file) return
-    if (!photoTypes.includes(file.type) || file.size > 2 * 1024 * 1024) {
+    if (!isSupportedPhoto(file) || file.size > 2 * 1024 * 1024) {
       setError('Выберите фото JPEG, PNG или WebP до 2 МБ.')
       return
     }
@@ -275,7 +318,7 @@ function App({ resetDemo, restoreDemo, updateDemoReview, updateDemoRedelivery }:
       await action()
     } catch (issue) {
       if (issue instanceof ApiError && issue.status === 410) setExpired(true)
-      else setError(issue instanceof ApiError && issue.status === 400 && issue.detail ? issue.detail : failure)
+      else setError(issue instanceof ApiError && [400, 507].includes(issue.status) && issue.detail ? issue.detail : failure)
     } finally {
       active.current = false
       setPending(false)
@@ -341,7 +384,7 @@ function App({ resetDemo, restoreDemo, updateDemoReview, updateDemoRedelivery }:
 
   async function saveRating() {
     const payload = JSON.stringify(ratings)
-    if (ratingAttempt.current?.payload !== payload) ratingAttempt.current = { payload, key: crypto.randomUUID() }
+    if (ratingAttempt.current?.payload !== payload) ratingAttempt.current = { payload, key: requestKey() }
     const saved = await api.rate(ratings, ratingAttempt.current.key)
     setView(previous => previous && { ...previous, ratings: saved })
     setEditRatings(false)
@@ -371,7 +414,7 @@ function App({ resetDemo, restoreDemo, updateDemoReview, updateDemoRedelivery }:
             navigate('options')
             return
           }
-          reportKey.current ||= crypto.randomUUID()
+          reportKey.current ||= requestKey()
           const resolution = await api.resolve(report, 'bonus', reportKey.current)
           setView(previous => previous && { ...previous, resolution })
         }
@@ -382,28 +425,35 @@ function App({ resetDemo, restoreDemo, updateDemoReview, updateDemoRedelivery }:
     navigate('details')
   }
 
-  function addPhotos(event: ChangeEvent<HTMLInputElement>) {
+  function addPhotos(event: ChangeEvent<HTMLInputElement>, forRevision = false) {
     const files = Array.from(event.target.files ?? [])
     event.target.value = ''
     if (!files.length) return
     setPhotoError('')
-    if (files.length + photos.length > 3 || files.some(file => !photoTypes.includes(file.type) || file.size > 2 * 1024 * 1024)) {
+    const attached = forRevision ? revisionPhotos.length : photos.length
+    if (files.length + attached > 3 || files.some(file => !isSupportedPhoto(file) || file.size > 2 * 1024 * 1024)) {
       setPhotoError('Можно добавить до трёх фото JPEG, PNG или WebP, до 2 МБ каждое.')
       return
     }
     void run(async () => {
       const added = await Promise.all(files.map(photoData))
-      setPhotos(previous => [...previous, ...added])
+      const setAttachments = forRevision ? setRevisionPhotos : setPhotos
+      setAttachments(previous => [...previous, ...added])
     }, 'Не удалось прочитать фото. Попробуйте добавить его ещё раз.')
   }
 
   function confirm() {
     if (currentResult) { showCurrentResult(); return }
     if (!effectiveOptionId) return
-    reportKey.current ||= crypto.randomUUID()
     void run(async () => {
+      reportKey.current ||= requestKey()
       const resolution = await api.resolve(report, effectiveOptionId, reportKey.current).catch(issue => {
-        if (issue instanceof ApiError && issue.status === 400) reportKey.current = ''
+        if (issue instanceof ApiError && [400, 507].includes(issue.status)) reportKey.current = ''
+        throw issue
+      }).catch(async issue => {
+        if (issue instanceof ApiError && issue.status < 500) throw issue
+        const accepted = await api.order().then(order => order.resolution, () => undefined)
+        if (accepted) return accepted
         throw issue
       })
       setView(previous => previous && { ...previous, resolution })
@@ -416,7 +466,7 @@ function App({ resetDemo, restoreDemo, updateDemoReview, updateDemoRedelivery }:
     reasons: 'Что пошло не так?',
     details: 'Уточните детали',
     options: onlyOption?.id === 'review' ? 'Обращение в ресторан' : onlyOption?.title ?? 'Как вам удобнее?',
-    result: redelivery?.title ?? (reviewStatus === 'photo-requested' ? 'Нужно фото' : reviewStatus === 'declined' ? 'В компенсации отказано'
+    result: redelivery?.title ?? (isRevisionRequest(reviewStatus) ? 'Уточните детали обращения' : reviewStatus === 'photo-requested' ? 'Нужно фото' : reviewStatus === 'declined' ? 'В компенсации отказано'
       : reviewStatus === 'offers-ready' ? 'Варианты компенсации' : result?.reviewOutcome ? 'Обращение рассмотрено'
       : callbackPending ? result?.waitText ?? result?.option.result ?? 'Перезвоним для уточнения деталей' : result?.option.id === 'review'
       ? 'Обращение на проверке' : result?.option.id === 'feedback' ? 'Обращение закрыто'
@@ -528,7 +578,7 @@ function App({ resetDemo, restoreDemo, updateDemoReview, updateDemoRedelivery }:
           : selected.length === 1 && selected.includes('late')
             ? <p>Если хотите, расскажите, как задержка повлияла на ваш заказ.</p>
             : selected.some(id => id !== 'other' && id !== 'late') && <p>Отметьте позиции и количество.</p>}
-        {selectedReasons.filter(reason => reason.id !== 'other' && reason.id !== 'late').map(reason => {
+        {selectedReasons.filter(reason => reason.id !== 'late' && !(wholeOrder && reason.id === 'other')).map(reason => {
           const items = order.items.filter(item => reason.kind === 'any' || item.kind === reason.kind)
           const available = items.filter(item => !report.lines.some(line => line.itemId === item.id && incompatible(reason.id, line.reason)))
           return <fieldset className="position-group" key={reason.id} disabled={pending} aria-labelledby={'reason-' + reason.id}>
@@ -536,6 +586,7 @@ function App({ resetDemo, restoreDemo, updateDemoReview, updateDemoRedelivery }:
             <h2 id={'reason-' + reason.id}>{reason.label}</h2>
             <button type="button" className="remove-reason" aria-label={'Убрать причину «' + reasonLabel(reason.id) + '»'} onClick={() => removeDetailsReason(reason.id)}>Убрать</button>
           </div>
+          {reason.id === 'other' && <small>Если проблема с конкретным блюдом, отметьте его. Ресторан сможет предложить довоз этой позиции.</small>}
           {reason.id === 'wrong' && <>
             <label className="choice"><input type="checkbox" checked={wholeOrder} onChange={event => setWrongOrder(event.target.checked)} />Перепутали весь заказ</label>
             {selectedReasons.some(entry => entry.id !== 'wrong' && entry.id !== 'other' && entry.id !== 'late') && <small>Если перепутали весь заказ, причины по отдельным позициям будут убраны.</small>}
@@ -560,7 +611,7 @@ function App({ resetDemo, restoreDemo, updateDemoReview, updateDemoRedelivery }:
           )}
         </fieldset>
         })}
-        {otherSelected && <div className="reason-heading other-heading">
+        {otherSelected && wholeOrder && <div className="reason-heading other-heading">
           <h2>Другая проблема</h2>
           <button className="remove-reason" type="button" disabled={pending} aria-label="Убрать причину «Другая проблема»" onClick={() => removeDetailsReason('other')}>Убрать</button>
         </div>}
@@ -573,11 +624,12 @@ function App({ resetDemo, restoreDemo, updateDemoReview, updateDemoRedelivery }:
           <textarea id="complaint-details-comment" maxLength={500} required={Boolean(complaintCommentRequired(selected))} value={comment} disabled={pending} onChange={event => { setComment(event.target.value); setError('') }} />
         </label>
         {showPhotos && <div className="attachments">
-          <label>{photoInstruction ? 'Фото обязательно' : 'Фото поможет быстрее разобраться в проблеме'}
+          <div>{photoInstruction ? 'Фото обязательно' : 'Фото поможет быстрее разобраться в проблеме'}
             {photoInstruction && <small>{photoInstruction}</small>}
             <small>До трёх фото JPEG, PNG или WebP, до 2 МБ каждое.</small>
-            <input type="file" aria-required={Boolean(photoInstruction)} accept={photoTypes.join(',')} multiple disabled={pending || photos.length >= 3} onChange={addPhotos} />
-          </label>
+          </div>
+          <PhotoPicker required={Boolean(photoInstruction)} multiple disabled={pending || photos.length >= 3} onChange={addPhotos} />
+          <small role="status">{photos.length ? 'Добавлено фото: ' + photos.length + ' из 3' : 'Фотографии ещё не добавлены'}</small>
           {photos.map((photo, index) => <div className="attachment" key={index}>
             <span>{photo.name}</span>
             <button type="button" className="secondary" disabled={pending} aria-label={'Убрать фото ' + photo.name}
@@ -615,23 +667,55 @@ function App({ resetDemo, restoreDemo, updateDemoReview, updateDemoRedelivery }:
 
       {!expired && step === 'result' && result && <>
         {!callbackPending && <p>{redelivery?.message ?? result.reviewOutcome?.message ?? result.waitText ?? result.option.result}</p>}
+        {redelivery && redeliveryItems(result) && <p>В довозе: {redeliveryItems(result)}</p>}
         {result.originalLatenessBonus && <p>За опоздание исходного заказа начислили {result.latenessPoints ?? 200} баллов.</p>}
         {result.reviewPhotoReceived && !result.reviewOutcome && <p>Фото получили. Продолжаем проверку.</p>}
-        {reviewStatus === 'photo-requested' && <label className="attachments">Добавить фото
+        {reviewStatus === 'photo-requested' && <div className="attachments">Добавить фото
           <small>JPEG, PNG или WebP, до 2 МБ.</small>
-          <input type="file" accept={photoTypes.join(',')} disabled={pending} onChange={sendRequestedPhoto} />
-        </label>}
+          <PhotoPicker disabled={pending} onChange={sendRequestedPhoto} />
+        </div>}
+        {isRevisionRequest(reviewStatus) && <>
+          {result.comment && <p><strong>Ваш первый комментарий:</strong> {result.comment}</p>}
+          {result.clarifications?.map((message, index) => <p key={index}><strong>Ваше уточнение:</strong> {message}</p>)}
+          <label className="comment">Что хотите уточнить?
+            <textarea maxLength={500} value={revisionComment} disabled={pending} onChange={event => setRevisionComment(event.target.value)} />
+          </label>
+          {!result.lines.length && !result.wholeOrder && result.reasons?.includes('other') && order && <fieldset className="position-group" disabled={pending}>
+            <legend>Уточните позицию, если проблема с блюдом</legend>
+            {order.items.map(item => <label className="choice" key={item.id}>
+              <input type="checkbox" checked={revisionItems.includes(item.id)} onChange={event => setRevisionItems(previous =>
+                event.target.checked ? [...previous, item.id] : previous.filter(id => id !== item.id))} />{item.name}
+            </label>)}
+          </fieldset>}
+          <div className="attachments">
+            {reviewStatus === 'revision-photo-requested' && <strong>Новое фото обязательно</strong>}
+            <PhotoPicker multiple required={reviewStatus === 'revision-photo-requested'} disabled={pending || revisionPhotos.length >= 3}
+              onChange={event => addPhotos(event, true)} />
+            <small>Новых фото: {revisionPhotos.length} из 3</small>
+            {revisionPhotos.map((photo, index) => <div className="attachment" key={index}><span>{photo.name}</span>
+              <button type="button" className="secondary" disabled={pending} aria-label={'Убрать фото ' + photo.name}
+                onClick={() => { setRevisionPhotos(previous => previous.filter((_, position) => position !== index)); setPhotoError('') }}>Убрать</button>
+            </div>)}
+            {photoError && <p className="error" role="alert">{photoError}</p>}
+          </div>
+          <button className="primary" disabled={pending || (reviewStatus === 'revision-photo-requested' && !revisionPhotos.length) ||
+            (!revisionComment.trim() && !revisionPhotos.length && !revisionItems.length)}
+            onClick={() => void run(async () => {
+              applyStatusUpdate(await api.submitClarification(revisionComment, revisionPhotos, revisionItems))
+              setRevisionComment(''); setRevisionPhotos([]); setRevisionItems([]); setPhotoError('')
+            }, 'Не удалось отправить уточнение. Попробуйте ещё раз.')}>Отправить уточнение</button>
+        </>}
         {reviewStatus === 'offers-ready' && <div className="choices">
-          {result.permitted?.bonus !== false && <button className="primary" disabled={pending} onClick={() =>
+          {(result.offeredCompensations ? result.offeredCompensations.includes('bonus') : result.permitted?.bonus !== false) && <button className="primary" disabled={pending} onClick={() =>
             void run(async () => applyStatusUpdate(await api.chooseReviewOffer('bonus')), 'Не удалось начислить баллы. Попробуйте ещё раз.')
           }>Получить {result.reviewPreferences?.points ?? 200} баллов</button>}
-          {result.permitted?.delivery && <button className="outline" disabled={pending} onClick={() =>
+          {redeliveryItems(result) && (result.offeredCompensations ? result.offeredCompensations.includes('delivery') : result.permitted?.delivery) && <button className="outline" disabled={pending} onClick={() =>
             void run(async () => applyStatusUpdate(await api.chooseReviewOffer('delivery')), 'Не удалось оформить довоз. Попробуйте ещё раз.')
-          }>Оформить довоз</button>}
-          {result.permitted?.refund && <button className="outline" disabled={pending} onClick={() =>
+          }>{redeliveryItems(result) ? 'Оформить довоз · ' + redeliveryItems(result) : 'Оформить довоз'}</button>}
+          {(result.offeredCompensations ? result.offeredCompensations.includes('refund') : result.permitted?.refund) && <button className="outline" disabled={pending} onClick={() =>
             void run(async () => applyStatusUpdate(await api.chooseReviewOffer('refund')), 'Не удалось оформить возврат. Попробуйте ещё раз.')
           }>Вернуть {result.refundAmount} ₽</button>}
-          {result.permitted?.callback !== false && <button className="outline" disabled={pending} onClick={() =>
+          {!result.offeredCompensations && result.permitted?.callback !== false && <button className="outline" disabled={pending} onClick={() =>
             void run(async () => applyStatusUpdate(await api.chooseReviewOffer('callback')), 'Не удалось заказать звонок. Попробуйте ещё раз.')
           }>Перезвоните мне</button>}
         </div>}
@@ -667,6 +751,9 @@ function App({ resetDemo, restoreDemo, updateDemoReview, updateDemoRedelivery }:
               const overview = await api.restaurantAction('called', 'Уточнили детали с гостем.', true)
               if (overview.current.resolution) applyStatusUpdate(overview.current.resolution)
             }, 'Не удалось зафиксировать звонок.')}>Сымитировать звонок ресторана</button>
+            {updateDemoReview && <button className="outline" type="button" onClick={() => updateDemoResult(() => updateDemoReview('revision-requested'))}>Вернуть на доработку</button>}
+            {updateDemoReview && result && canRequestClarificationPhoto(result) && <button className="outline" type="button"
+              onClick={() => updateDemoResult(() => updateDemoReview('revision-photo-requested'))}>Вернуть на доработку с запросом фото</button>}
           </div>
         )}
         {step === 'result' && result?.option.id === 'review' && !result.reviewOutcome && !callbackPending && updateDemoReview && (
@@ -675,6 +762,9 @@ function App({ resetDemo, restoreDemo, updateDemoReview, updateDemoRedelivery }:
               (result.permitted?.bonus !== false || result.permitted?.delivery || result.permitted?.refund)
               ? <button className="primary" onClick={() => updateDemoResult(() => updateDemoReview('offers-ready'))}>Показать варианты компенсации</button>
               : result.permitted?.bonus !== false && <button className="primary" onClick={() => updateDemoResult(() => updateDemoReview('approved'))}>Рассмотрено · начислены баллы</button>}
+            <button className="outline" onClick={() => updateDemoResult(() => updateDemoReview('revision-requested'))}>Вернуть на доработку</button>
+            {canRequestClarificationPhoto(result) && <button className="outline"
+              onClick={() => updateDemoResult(() => updateDemoReview('revision-photo-requested'))}>Вернуть на доработку с запросом фото</button>}
             {canRequestReviewPhoto(result) && <button className="outline" onClick={() => updateDemoResult(() => updateDemoReview('photo-requested'))}>Запросить фото</button>}
             <button className="outline" onClick={() => updateDemoResult(() => updateDemoReview('declined'))}>Показать отказ</button>
           </div>

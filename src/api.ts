@@ -65,7 +65,10 @@ export type Option = {
   result: string
 }
 export type RedeliveryStatus = 'created' | 'searching' | 'waiting' | 'assigned' | 'on-way' | 'delayed' | 'delivered'
-export type ReviewStatus = 'approved' | 'photo-requested' | 'declined' | 'offers-ready'
+export type ReviewStatus = 'approved' | 'photo-requested' | 'declined' | 'offers-ready' | 'revision-requested' | 'revision-photo-requested'
+export const isRevisionRequest = (status?: string) => status === 'revision-requested' || status === 'revision-photo-requested'
+export const compensationChoices = ['bonus', 'delivery', 'refund'] as const
+export type CompensationChoice = typeof compensationChoices[number]
 export type NetworkRisk = { ownCompensations: number; partnerCompensations: number; confirmedAbuse: number }
 export const redeliveryStatuses: Record<RedeliveryStatus, { title: string; message: string; next?: RedeliveryStatus }> = {
   created: { title: 'Довоз оформлен', message: 'Привезём выбранные позиции за 25–35 минут на адрес заказа.', next: 'assigned' },
@@ -86,6 +89,10 @@ export type Resolution = {
   reviewOutcome?: { status?: ReviewStatus; message: string }
   reviewPreferences?: { photoAttached: boolean; points: number; preferred: 'delivery' | 'bonus' | 'callback' | 'offers' }
   reviewPhotoReceived?: boolean
+  offeredCompensations?: CompensationChoice[]
+  clarifications?: string[]
+  clarificationPhotos?: Report['photos']
+  clarificationReceivedAt?: string
   redeliveryStatus?: RedeliveryStatus
   redeliveryBonus?: boolean
   redeliveryMealPoints?: number
@@ -97,6 +104,7 @@ export type Resolution = {
   callNote?: string
   missedCallCount?: number
   waitText?: string
+  policy?: Pick<RestaurantSettings, 'operatorLimit' | 'replyMinutes' | 'callbackMinutes' | 'offersMinutes' | 'channels'>
   networkRisk?: NetworkRisk
   assignee?: string
   comment?: string
@@ -109,19 +117,33 @@ export type Resolution = {
   refundReceived?: boolean
   pilotGroup?: PilotGroup
 }
+export function availableCompensations(resolution: Resolution): CompensationChoice[] {
+  return compensationChoices.filter(choice => choice === 'bonus' ? resolution.permitted?.bonus !== false
+    : choice === 'refund' ? Boolean(resolution.permitted?.refund && resolution.refundAmount)
+      : Boolean(resolution.permitted?.delivery && (resolution.wholeOrder || resolution.lines.length)))
+}
+export function canRequestClarificationPhoto(resolution: Resolution) {
+  const excluded: Reason[] = ['cold', 'missing-extra', 'missing-food', 'late']
+  return Boolean(resolution.reasons?.length && resolution.reasons.every(reason => !excluded.includes(reason)))
+}
+export function redeliveryItems(resolution: Resolution) {
+  const items = new Map<string, number>()
+  for (const { item, quantity } of resolution.lines) items.set(item, Math.max(items.get(item) ?? 0, quantity))
+  return resolution.wholeOrder ? 'Весь заказ' : [...items].map(([name, quantity]) => quantity > 1 ? name + ' × ' + quantity : name).join(', ')
+}
 export function canRequestReviewPhoto(resolution: Resolution) {
   if (resolution.permitted) return resolution.permitted.requestPhoto && !resolution.reviewPhotoReceived
   return (resolution.reasons ?? []).some(id => id === 'quality' || id === 'other') &&
     !requiredPhotoInstruction(resolution.reasons ?? []) &&
     !resolution.reviewPreferences?.photoAttached && !resolution.reviewPhotoReceived
 }
-export type OrderView = { order: Order; ratings?: Ratings; resolution?: Resolution; settings?: RestaurantSettings; participating?: boolean; loyalty?: boolean; smsReady?: boolean; pointId?: PointId; synthetic?: boolean; restaurantContactPhone?: string }
+export type OrderView = { order: Order; ratings?: Ratings; resolution?: Resolution; settings?: RestaurantSettings; participating?: boolean; loyalty?: boolean; smsReady?: boolean; pointId?: PointId; synthetic?: boolean; restaurantContactPhone?: string; pilotOrder?: { run: string; id: string; group: PilotGroup; at: string } }
 export type PilotObservation = {
   pointId: PointId
   pilotGroup: PilotGroup
   date: string
   delivered: number
-  guestId: string
+  guestId?: string
   repeatOrders: { id: string; date: string; pointId: PointId; revenue: number; variableCost: number }[]
   cost: { compensation: number; redelivery: number; staffMinutes: number }
 }
@@ -170,6 +192,8 @@ export const api = {
     request<Resolution>('resolution', 'POST', { report, optionId }, key),
   uploadReviewPhoto: (photo: Report['photos'][number]) =>
     request<Resolution>('resolution/photo', 'PUT', { photo }),
+  submitClarification: (comment: string, photos: Report['photos'], itemIds: string[]) =>
+    request<Resolution>('resolution/clarification', 'PUT', { comment, photos, itemIds }),
   claimRedeliveryBonus: () => request<Resolution>('resolution/redelivery-bonus', 'PUT', {}),
   chooseReviewOffer: (choice: 'bonus' | 'callback' | 'delivery' | 'refund') =>
     request<Resolution>('resolution/review-offer', 'PUT', { choice }),
@@ -180,8 +204,10 @@ export const api = {
   testRestaurantRule: (sample: RuleTestInput) =>
     request<{ options: Option[]; detail: string; timing: DeliveryTimingCheck }>('restaurant/test', 'POST', sample),
   clearGuestHistory: () => request<RestaurantOverview>('restaurant/clear-guest-history', 'POST', {}),
+  recordPilotControl: () => request<RestaurantOverview>('restaurant/pilot-control', 'POST', {}),
   resetSampleCases: () => request<RestaurantOverview>('restaurant/reset-sample-cases', 'POST', {}),
-  restaurantAction: (action: 'assign' | 'called' | 'call-missed' | ReviewStatus | 'delivery' | 'redelivery' | 'sample-photo' | 'risk-decline', detail?: string, manager = false, points?: number, caseId?: string) =>
-    request<RestaurantOverview>('restaurant/action', 'POST', { action, detail, manager, points, caseId }),
+  restoreDemoDefaults: () => request<RestaurantOverview>('restaurant/restore-defaults', 'POST', {}),
+  restaurantAction: (action: 'called' | 'call-missed' | 'compensate' | ReviewStatus | 'delivery' | 'redelivery' | 'sample-photo' | 'risk-decline', detail?: string, manager = false, points?: number, caseId?: string, offers?: CompensationChoice[], compensation?: CompensationChoice) =>
+    request<RestaurantOverview>('restaurant/action', 'POST', { action, detail, manager, points, caseId, offers, compensation }),
 }
 import type { PilotGroup, PointId, RestaurantSettings, RestaurantState } from './restaurant-settings'

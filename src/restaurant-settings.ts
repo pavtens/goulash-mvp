@@ -62,17 +62,17 @@ export const initialSettings: RestaurantSettings = {
   orderLimit: 2000,
   guestLimit: 5000,
   windowMinutes: 240,
-  minColdDelayMinutes: 15,
+  minColdDelayMinutes: 0,
   operator: 'Администратор смены',
   shiftStart: '09:00',
   shiftEnd: '23:00',
   operatorLimit: 1000,
   rules: Object.fromEntries(reasons.map(({ id }) => [id, {
     enabled: true,
-    handling: ['missing-food', 'missing-extra', 'late'].includes(id) ? 'automatic' : 'review',
+    handling: id === 'other' ? 'review' : 'automatic',
     bonus: true,
     refund: false,
-    delivery: ['missing-food', 'missing-extra', 'wrong'].includes(id),
+    delivery: ['missing-food', 'missing-extra', 'wrong', 'other'].includes(id),
     callback: id !== 'late',
     photo: ['wrong', 'damaged'].includes(id) ? 'required' : ['quality', 'other'].includes(id) ? 'optional' : 'none',
   }])) as RestaurantSettings['rules'],
@@ -84,6 +84,7 @@ export const demoStorageKeys = {
   reset: 'roll-and-wok:guest-demo:v2:reset',
   sampleEdits: 'roll-and-wok:guest-demo:v2:sample-edits:v2',
 }
+export const demoCompletedPilot = 'baseline'
 export const demoPoints = [
   { id: 'central', label: 'Центр', number: '1048' },
   { id: 'north', label: 'Север', number: '2092' },
@@ -110,6 +111,10 @@ export type RestaurantState = {
   connection: 'unconnected' | 'connected' | 'partial'
   loyalty: boolean
   pilotActive: boolean
+  pilotStartedAt?: string
+  demoStartedAt?: number
+  sampleTimersStartedAt?: number
+  defaultsVersion?: number
   pilotGroups: Record<PointId, PilotGroup>
   demoPointId: PointId
   demoDelayMinutes: number
@@ -187,6 +192,8 @@ export function demoStatus(resolution: Resolution) {
     case 'declined': return 'Отказ'
     case 'approved': return 'Решено'
     case 'photo-requested': return 'Ждём фото'
+    case 'revision-requested':
+    case 'revision-photo-requested': return 'Ждём уточнений'
     case 'offers-ready': return 'Ждём выбор гостя'
     default: return resolution.assignee ? 'В работе' : 'На проверке'
   }

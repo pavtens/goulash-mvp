@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react'
-import { api, canRequestReviewPhoto, reasonLabel, reasons, redeliveryStatuses, type Reason, type RestaurantOverview } from './api'
-import { callRequired, caseHandle, demoPoints, groupLabels, demoStatus, demoStorageKeys, guestWaitText, importedDemoPoints, needsRestaurantAction, needsRiskReview, readyPilotGroups, usableChannels, initialSettings, type Channel, type ComplaintRule, type NetworkScenario, type PilotGroup, type PointId, type RestaurantSettings, type RestaurantState } from './restaurant-settings'
+import { api, availableCompensations, canRequestClarificationPhoto, canRequestReviewPhoto, reasonLabel, reasons, redeliveryItems, redeliveryStatuses, type CompensationChoice, type Reason, type RestaurantOverview } from './api'
+import { callRequired, caseHandle, demoCompletedPilot, demoPoints, groupLabels, demoStatus, demoStorageKeys, guestWaitText, importedDemoPoints, needsRestaurantAction, needsRiskReview, readyPilotGroups, usableChannels, initialSettings, type Channel, type ComplaintRule, type NetworkScenario, type PilotGroup, type PointId, type RestaurantSettings, type RestaurantState } from './restaurant-settings'
 import { reportDate } from './demo-statistics'
 import { PilotResults } from './pilot-results'
 import './restaurant.css'
@@ -8,7 +8,7 @@ import './restaurant.css'
 const sections = ['Подключение', 'Оценка и каналы', 'Правила компенсаций', 'Команда и пилот', 'Обращения', 'Результаты', 'Результаты пилота'] as const
 const channels: Record<Channel, string> = { sms: 'SMS', push: 'Пуш в приложении', tracking: 'Кнопка в трекинге' }
 const guestUrl = new URL('./', location.href).pathname
-const statuses = ['Все', 'На проверке', 'В работе', 'Ждём фото', 'Ждём выбор гостя', 'Довоз', 'Доставлено', 'Решено', 'Отказ']
+const statuses = ['Все', 'На проверке', 'В работе', 'Ждём уточнений', 'Ждём фото', 'Ждём выбор гостя', 'Довоз', 'Доставлено', 'Решено', 'Отказ']
 const channelHelp: Record<Channel, string> = {
   sms: 'Гость получает SMS со ссылкой на веб-оценку заказа.',
   push: 'Приглашение открывает экран оценки в приложении ресторана.',
@@ -33,7 +33,8 @@ function Info({ children }: { children: string }) {
 }
 
 function comparable(state: RestaurantState) {
-  return JSON.stringify({ ...state, settings: { ...state.settings, channels: [...state.settings.channels].sort() } }, (_, value: unknown) =>
+  const { sampleTimersStartedAt, ...settingsState } = state
+  return JSON.stringify({ ...settingsState, settings: { ...state.settings, channels: [...state.settings.channels].sort() } }, (_, value: unknown) =>
     value && typeof value === 'object' && !Array.isArray(value)
       ? Object.fromEntries(Object.entries(value).sort(([first], [second]) => first.localeCompare(second)))
       : value)
@@ -73,7 +74,9 @@ export function RestaurantApp() {
   const [note, setNote] = useState('')
   const [callCaseId, setCallCaseId] = useState('')
   const [callDetails, setCallDetails] = useState('')
+  const [directCompensation, setDirectCompensation] = useState<CompensationChoice | ''>('')
   const [customPoints, setCustomPoints] = useState('')
+  const [offerSelection, setOfferSelection] = useState<CompensationChoice[]>()
   const [filter, setFilter] = useState('Все')
   const [reasonFilter, setReasonFilter] = useState('')
   const [caseId, setCaseId] = useState('')
@@ -128,11 +131,14 @@ export function RestaurantApp() {
   if (!draft || !data) return <main className="console-loading">{error || 'Загружаем кабинет…'}</main>
   const settings = draft.settings
   const saved = data.state
+  const connected = saved.connection !== 'unconnected'
+  const activeSection = connected ? section : 'Подключение'
+  const imported = importedDemoPoints(saved.connection)
   const changed = comparable(draft) !== comparable(saved)
   const orders = [data.current, ...data.archive]
-  const cases = orders.filter(view => view.resolution).map(view => ({ view, id: caseHandle(view) }))
+  const cases = orders.filter(view => view.resolution && imported.some(point => point.id === view.pointId)).map(view => ({ view, id: caseHandle(view) }))
   const work = cases.filter(({ view }) => needsRestaurantAction(view.resolution!) && (manager || !view.resolution!.needsManager))
-  const open = cases.filter(({ view }) => !work.some(item => item.view === view) && ['На проверке','В работе','Ждём фото','Ждём выбор гостя','Довоз'].includes(demoStatus(view.resolution!)))
+  const open = cases.filter(({ view }) => !work.some(item => item.view === view) && ['На проверке','В работе','Ждём фото','Ждём уточнений','Ждём выбор гостя','Довоз'].includes(demoStatus(view.resolution!)))
   const history = cases.filter(({ view }) => ['Решено','Отказ','Доставлено'].includes(demoStatus(view.resolution!)))
   const displayedCases = (queue === 'work' ? work : queue === 'open' ? open : history)
     .filter(item => (filter === 'Все' || demoStatus(item.view.resolution!) === filter) && (!reasonFilter || item.view.resolution!.reasons?.includes(reasonFilter as Reason)))
@@ -150,12 +156,15 @@ export function RestaurantApp() {
   const canAct = waiting && (manager || !resolution?.needsManager)
   const mustCall = Boolean(resolution && callRequired(resolution))
   const canCall = canAct && !resolution?.calledAt
-  const callOpen = Boolean(canCall && orderView && caseHandle(orderView) === callCaseId)
+  const canDeclineWithoutCalling = manager && Boolean(resolution?.networkRisk?.confirmedAbuse)
+  const onlyCall = mustCall && !canDeclineWithoutCalling
+  const callOpen = Boolean(canCall && (onlyCall || (orderView && caseHandle(orderView) === callCaseId)))
   const phone = orderView?.restaurantContactPhone?.replace(/[\s()-]/g, '')
   const callablePhone = phone && /^\+?\d{7,15}$/.test(phone) ? phone : undefined
   const offerAfterReview = resolution?.reviewPreferences?.preferred === 'offers' ||
     (resolution?.reviewPreferences?.preferred === 'callback' && Boolean(resolution.calledAt && (resolution.permitted?.delivery || resolution.permitted?.refund)))
-  const mayOfferCompensation = resolution?.permitted?.bonus !== false || resolution?.permitted?.refund || resolution?.permitted?.delivery
+  const compensationOptions = resolution ? availableCompensations(resolution) : []
+  const selectedCompensations = offerSelection ?? compensationOptions
   const redelivery = resolution?.redeliveryStatus ?? 'searching'
   const nextStatus = resolution?.option.id === 'delivery' ? redeliveryStatuses[redelivery].next : undefined
   const remainingTime = deadlineTime(resolution?.dueAt) - now
@@ -172,7 +181,6 @@ export function RestaurantApp() {
   const sampleItems = data.current.order.items.filter(item => reasonKind === 'any' || item.kind === reasonKind)
   const sampleSelection = sampleItems.find(item => item.id === sampleItem) ?? sampleItems[0]
   const sampleNeedsItem = reason !== 'late' && reason !== 'other' && !(reason === 'wrong' && sampleWhole)
-  const imported = importedDemoPoints(saved.connection)
   const pilotReady = usableChannels(draft).length > 0 && Boolean(settings.operator.trim()) &&
     reasons.some(item => settings.rules[item.id].enabled) && readyPilotGroups({ ...draft, connection: saved.connection })
 
@@ -227,6 +235,7 @@ export function RestaurantApp() {
       setData(previous => previous && { ...previous, state })
       setDraft(previous => previous && { ...previous, connection: state.connection,
         pilotActive: previousState?.pilotActive !== state.pilotActive ? state.pilotActive : previous.pilotActive })
+      if (!manager && state.connection !== 'unconnected') openQueue('work')
       if (state.connection === 'connected') {
         setConnectionFeedback({ message: previousState?.connection === 'connected'
           ? 'Ключ принят. Все 4 тестовые точки уже подключены.'
@@ -287,28 +296,33 @@ export function RestaurantApp() {
     const isCall = action === 'called' || action === 'call-missed'
     void perform(async () => {
       try {
-        const points = (action === 'approved' || action === 'offers-ready') && customPoints ? Number(customPoints) : undefined
+        const offers = action === 'offers-ready' ? selectedCompensations : undefined
+        const points = (action === 'approved' || offers?.includes('bonus')) && customPoints ? Number(customPoints) : undefined
         const id = caseHandle(orderView)
-        const next = await api.restaurantAction(action, detail, manager, points, id)
+        const compensation = action === 'called' || action === 'compensate' ? directCompensation || undefined : undefined
+        const next = await api.restaurantAction(action, detail, manager, points, id, offers, compensation)
         setCaseId(id)
         setData(next)
+        setDirectCompensation('')
         if (isCall) {
           setCallCaseId('')
           setCallDetails('')
         } else {
           setNote('')
           setCustomPoints('')
+          setOfferSelection(undefined)
         }
       }
       catch (issue) { setData(await api.restaurant()); throw issue }
     }, action === 'call-missed' ? 'Попытка звонка сохранена. Срок ответа сохранён.'
-      : action === 'called' ? 'Итог звонка сохранён. Можно продолжить работу с обращением.'
+      : action === 'called' ? directCompensation ? 'Итог звонка и согласованная компенсация сохранены.' : 'Итог звонка сохранён. Можно продолжить работу с обращением.'
         : orderView.synthetic ? 'Тестовое обращение обновлено.' : 'Статус обращения обновлён.')
   }
 
   function openCall() {
     if (!orderView) return
     setCallDetails('')
+    setDirectCompensation('')
     setCallCaseId(caseHandle(orderView))
     setError('')
     setNotice('')
@@ -317,6 +331,28 @@ export function RestaurantApp() {
   function filterCases(status: string, reason: string) {
     setFilter(status); setReasonFilter(reason); setCaseId(''); setNote(''); setCustomPoints(''); setCaseLimit(20)
     setCallCaseId(''); setCallDetails('')
+    setOfferSelection(undefined); setDirectCompensation('')
+  }
+
+  function compensationSelect(label: string, placeholder: string) {
+    if (!resolution || !compensationOptions.length) return null
+    const labels = {
+      bonus: (resolution.reviewPreferences?.points ?? 200) + ' баллов',
+      delivery: 'Передать в довоз · ' + redeliveryItems(resolution),
+      refund: 'Вернуть ' + resolution.refundAmount + ' ₽',
+    }
+    return <label>{label}<select disabled={busy} value={directCompensation} onChange={event => setDirectCompensation(event.target.value as CompensationChoice | '')}>
+      <option value="">{placeholder}</option>
+      {compensationOptions.map(choice => <option key={choice} value={choice}>{labels[choice]}</option>)}
+    </select></label>
+  }
+
+  function revisionActions() {
+    return <>
+      <button className="console-secondary" disabled={busy || !note.trim()} onClick={() => act('revision-requested', note)}>Вернуть на доработку</button>
+      {resolution && canRequestClarificationPhoto(resolution) && <button className="console-secondary" disabled={busy || !note.trim()}
+        onClick={() => act('revision-photo-requested', note)}>Вернуть на доработку с запросом фото</button>}
+    </>
   }
 
   function openQueue(next: typeof queue, status = 'Все') {
@@ -355,8 +391,8 @@ export function RestaurantApp() {
     <aside className="console-sidebar">
       <a className="console-brand" href="?view=restaurant"><span>И</span><strong>Исправим</strong></a>
       <p>{saved.settings.brand}</p>
-      <nav aria-label="Разделы кабинета">{sections.filter(item => manager || item === 'Обращения').map(item =>
-        <button key={item} type="button" aria-current={section === item ? 'page' : undefined}
+      <nav aria-label="Разделы кабинета">{sections.filter(item => !connected ? item === 'Подключение' : manager || item === 'Обращения').map(item =>
+        <button key={item} type="button" aria-current={activeSection === item ? 'page' : undefined}
           onClick={() => { setSection(item); setError(''); setNotice('') }}>{item}</button>
       )}</nav>
       <div className="console-side-links">
@@ -365,7 +401,7 @@ export function RestaurantApp() {
       </div>
     </aside>
     <main className="console-main">
-      <header className="console-header"><div><p>Кабинет ресторана · демо</p><h1>{section}</h1></div>
+      <header className="console-header"><div><p>Кабинет ресторана · демо</p><h1>{activeSection}</h1></div>
         <label>Роль в демо<select value={manager ? 'manager' : 'operator'} onChange={event => {
           setManager(event.target.value === 'manager')
           if (event.target.value === 'operator') openQueue('work')
@@ -375,7 +411,7 @@ export function RestaurantApp() {
       </header>
       {notice && <p className="console-success" role="status">{notice}</p>}
       {error && <p className="console-error" role="alert">{error}</p>}
-      {section === 'Подключение' && <Panel title="Интеграция с Goulash">
+      {activeSection === 'Подключение' && <Panel title="Интеграция с Goulash">
         <form className="console-form" onSubmit={connect}>
           <label>Тестовый API-ключ<input value={key} onChange={event => {
             setKey(event.target.value); setConnectionFeedback(undefined)
@@ -385,14 +421,14 @@ export function RestaurantApp() {
         {connectionFeedback && <p className={connectionFeedback.error ? 'console-error' : 'console-success'}
           role={connectionFeedback.error ? 'alert' : 'status'}>{connectionFeedback.message}</p>}
         {saved.connection === 'partial' && <p className="console-error" role="status">Часть точек не импортирована: Юг и Восток. Проверьте доступ ключа к этим точкам и повторите импорт. В демо для полного импорта введите <code>demo</code>.</p>}
-        <p>Ключ <code>demo</code> импортирует все точки. <code>demo-partial</code> показывает частичный импорт. Другое значение считается недействительным ключом.</p>
+        <p>Ключ <code>demo</code> импортирует тестовые точки и меню и открывает обращения, настройки и пилот. <code>demo-partial</code> подключает только Центр и Север.</p>
         <dl className="console-facts">
           <div><dt>Подключение</dt><dd>{saved.connection === 'connected' ? 'Подключено' : saved.connection === 'partial' ? 'Частично подключено' : 'Ожидает подключения'}</dd></div>
           <div><dt>Точки и меню</dt><dd>{imported.length === 0 ? 'Ожидают импорта' : imported.map(point => point.label).join(', ') + ' · ' + data.current.order.items.length + ' позиции меню'}</dd></div>
-          <div><dt>Бонусы</dt><dd>{saved.loyalty ? 'Доступны в демо' : 'Недоступны гостю'}</dd></div>
+          <div><dt>Бонусы</dt><dd>{!connected ? 'Ожидают подключения' : saved.loyalty ? 'Доступны в демо' : 'Недоступны гостю'}</dd></div>
         </dl>
       </Panel>}
-      {section === 'Оценка и каналы' && <form onSubmit={saveSettings}>
+      {activeSection === 'Оценка и каналы' && <form onSubmit={saveSettings}>
         <div className="console-columns">
           <Panel title="Форма и оформление"><div className="console-fields">
             {textField('Название ресторана','brand')}{textField('Цвет кнопок','accent','color')}
@@ -420,7 +456,7 @@ export function RestaurantApp() {
           </div></Panel>
         </div>{saveBar}
       </form>}
-      {section === 'Оценка и каналы' && <Panel title="SMS-провайдер">
+      {activeSection === 'Оценка и каналы' && <Panel title="SMS-провайдер">
         <p>В демо подключение и отправка SMS имитируются. Для проверки подключения используйте ключ <code>demo-sms</code>.</p>
         <p>С действующим договором понадобится API-ключ из кабинета провайдера и согласованное имя отправителя. Контакт гостя передаётся по заказу из системы ресторана.</p>
         <form className="console-form" onSubmit={event => { event.preventDefault(); connectSms(smsKey.trim()) }}>
@@ -440,7 +476,7 @@ export function RestaurantApp() {
           <a href={guestUrl + '?channel=tracking'} target="_blank" rel="noreferrer">Проверить кнопку в отслеживании заказа ↗</a>
         </div>}
       </Panel>}
-      {section === 'Правила компенсаций' && <>
+      {activeSection === 'Правила компенсаций' && <>
         <form onSubmit={saveSettings}>
           <Panel title="Какие решения доступны гостю">
             <div className="console-table-wrap"><table className="console-table">
@@ -473,7 +509,7 @@ export function RestaurantApp() {
             <label><span>Срок подачи жалобы после доставки, ч <Info>Отсчёт идёт от фактической доставки. По истечении срока новую жалобу открыть нельзя.</Info></span>
               <input type="number" min="0" max="168" step="0.25" required value={settings.windowMinutes / 60}
                 onChange={event => edit('windowMinutes', Math.round(Number(event.target.value) * 60))} /></label>
-            {numberField('Остывшее блюдо. Автоодобрение при опоздании от, мин.','minColdDelayMinutes',1,180,1,
+            {numberField('Остывшее блюдо. Автоодобрение при опоздании от, мин.','minColdDelayMinutes',0,180,1,
               'Сравниваем фактическую доставку с первоначальным сроком, обещанным гостю при заказе. При меньшем опоздании или отсутствии данных обращение проверяет сотрудник.',!coldAutomatic)}
           </div>{saveBar}</Panel>
         </form>
@@ -505,7 +541,7 @@ export function RestaurantApp() {
           </> : !testError && <span>{testing ? 'Рассчитываем варианты компенсации…' : 'Результат проверки появится здесь.'}</span>}</div>
         </Panel>
       </>}
-      {section === 'Команда и пилот' && <form onSubmit={saveSettings}>
+      {activeSection === 'Команда и пилот' && <form onSubmit={saveSettings}>
         <div className="console-columns">
           <Panel title="Команда"><div className="console-fields">
             {textField('Ответственный администратор','operator')}
@@ -518,7 +554,8 @@ export function RestaurantApp() {
               onChange={event => setDraft({ ...draft, pilotGroups: { ...draft.pilotGroups, [point.id]: event.target.value as PilotGroup } })}>
               {(Object.keys(groupLabels) as PilotGroup[]).map(group => <option value={group} key={group}>{groupLabels[group]}</option>)}
             </select></label>)}
-            <p>Состояние — {saved.pilotActive ? 'пилот запущен' : 'подготовка'}</p>
+            <p>Состояние — {saved.pilotActive ? 'пилот запущен' : 'пилот завершён'}</p>
+            {!saved.pilotActive && saved.pilotStartedAt && <p className="console-warning">Пилот уже запускался. Новый запуск обнулит результаты предыдущего.</p>}
             {!pilotReady && <ul>
               {imported.length < 2 && <li>Подключи хотя бы две точки в разделе «Подключение».</li>}
               {!usableChannels(draft).length && <li>{settings.channels.includes('sms') ? 'SMS-провайдер не подключён. Подключите его или включите другой канал.' : 'Включи канал в разделе «Оценка и каналы».'}</li>}
@@ -529,9 +566,16 @@ export function RestaurantApp() {
             </ul>}
             <div className="console-actions">
               <button type="button" className="console-primary" disabled={busy || (!saved.pilotActive && !pilotReady)}
-                onClick={() => void perform(async () => applySaved(await api.saveRestaurant({ ...draft, pilotActive: !saved.pilotActive })),
-                  saved.pilotActive ? 'Пилот остановлен.' : 'Пилот запущен. Гостевой экран учитывает группу точки.')}>
-                {saved.pilotActive ? 'Остановить пилот' : 'Запустить пилот'}
+                onClick={() => {
+                  if (!saved.pilotActive && saved.pilotStartedAt && !window.confirm('Пилот уже запускался. Перезапуск обнулит результаты пилота и начнёт новый сбор статистики. Продолжить?')) return
+                  void perform(async () => {
+                    await api.saveRestaurant({ ...draft, pilotActive: !saved.pilotActive })
+                    const next = await api.restaurant()
+                    applySaved(next.state)
+                    setData(next)
+                  }, saved.pilotActive ? 'Пилот остановлен. Результаты сохранены.' : 'Пилот запущен. Результаты заполнятся после новых тестовых заказов.')
+                }}>
+                {saved.pilotActive ? 'Остановить пилот' : 'Перезапустить пилот'}
               </button>
               <button type="button" className="console-secondary" onClick={() => setSection('Результаты пилота')}>Открыть отчёт пилота</button>
             </div>
@@ -545,7 +589,7 @@ export function RestaurantApp() {
           </div>
         </Panel>{saveBar}
       </form>}
-      {section === 'Обращения' && <div className="console-queue">
+      {activeSection === 'Обращения' && <div className="console-queue">
         <Panel title="Очередь">
           <div className="console-actions console-queue-tabs" aria-label="Группа обращений">
             <button type="button" className={queue === 'work' ? 'console-primary' : 'console-secondary'} aria-pressed={queue === 'work'} onClick={() => openQueue('work')}>К работе · {work.length}</button>
@@ -553,7 +597,7 @@ export function RestaurantApp() {
             <button type="button" className={queue === 'history' ? 'console-primary' : 'console-secondary'} aria-pressed={queue === 'history'} onClick={() => openQueue('history')}>История · {history.length}</button>
           </div>
           {queue === 'work' && (overdue > 0 || dueSoon > 0) && <p className={overdue ? 'console-error' : 'console-warning'}>
-            {overdue > 0 && 'Просрочено: ' + overdue + '. '}{dueSoon > 0 && 'До срока не более 3 минут: ' + dueSoon + '.'}
+            {overdue > 0 && 'Просрочено: ' + overdue}{overdue > 0 && dueSoon > 0 && '. '}{dueSoon > 0 && 'Скоро истекут: ' + dueSoon}
           </p>}
           {queue === 'open' && <p>Ожидаем гостя, курьера или управляющего. Статус обновится после их действия.</p>}
           <div className="console-fields">
@@ -567,7 +611,7 @@ export function RestaurantApp() {
             const remaining = deadlineTime(view.resolution!.dueAt) - now
             const urgency = queue !== 'work' ? '' : remaining <= 0 ? overdueLabel(remaining) : remaining <= 3 * 60000 ? 'Срок скоро истечёт' : ''
             return <button type="button" className="case-row" aria-pressed={view === orderView} key={id} onClick={() => {
-              setCaseId(id); setNote(''); setCustomPoints(''); setCallCaseId(''); setCallDetails('')
+              setCaseId(id); setNote(''); setCustomPoints(''); setCallCaseId(''); setCallDetails(''); setOfferSelection(undefined); setDirectCompensation('')
             }}>
             <strong>Заказ № {view.order.number}</strong><span>{demoStatus(view.resolution!)}</span>
             <small>{view.resolution!.reasons?.map(reasonLabel).join(', ') || view.resolution!.option.title}</small>
@@ -606,7 +650,8 @@ export function RestaurantApp() {
               {line.receivedItem && <div>Получили: {line.receivedItem}</div>}
             </li>)}</ul>}
             {resolution.comment && <p className="console-preview">{resolution.comment}</p>}
-            {!!resolution.photos?.length && <div className="console-photos">{resolution.photos.map((photo,index) => {
+            {resolution.clarifications?.map((message, index) => <p key={index} className="console-preview">Уточнение гостя: {message}</p>)}
+            {Boolean(resolution.photos?.length || resolution.clarificationPhotos?.length) && <div className="console-photos">{[...(resolution.photos ?? []), ...(resolution.clarificationPhotos ?? [])].map((photo,index) => {
               return orderView?.synthetic
                 ? <a key={index} className="console-evidence" href={photo.data} target="_blank" rel="noreferrer"><img src={photo.data} alt="Фото из обращения" loading="lazy" /></a>
                 : <a key={index} href={photo.data} download={photo.name}><img src={photo.data} alt="Фото из обращения" loading="lazy" /></a>
@@ -618,11 +663,19 @@ export function RestaurantApp() {
                 : callablePhone ? <a href={'tel:' + callablePhone}>{orderView?.restaurantContactPhone}</a> : 'Номер гостя в заказе недоступен.'}</p>
               <label>Что удалось уточнить<textarea value={callDetails} onChange={event => setCallDetails(event.target.value)} maxLength={500}
                 placeholder="Например, гость уточнил, что блюдо было пересолено" /></label>
+              {compensationSelect('Компенсация, согласованная с гостем', 'Решение ещё не согласовано')}
               <div className="console-actions">
-                <button className="console-primary" disabled={busy || !callDetails.trim()} onClick={() => act('called', callDetails)}>Уточнили детали</button>
+                <button className="console-primary" disabled={busy || !callDetails.trim()} onClick={() => act('called', callDetails)}>
+                  {directCompensation ? 'Сохранить звонок и применить компенсацию' : 'Уточнили детали'}
+                </button>
                 <button className="console-secondary" disabled={busy} onClick={() => act('call-missed')}>Не дозвонились</button>
-                <button className="console-secondary" disabled={busy} onClick={() => { setCallCaseId(''); setCallDetails('') }}>Отмена</button>
+                {!onlyCall && <button className="console-secondary" disabled={busy} onClick={() => { setCallCaseId(''); setCallDetails('') }}>Отмена</button>}
               </div>
+              <details>
+                <summary>Попросить гостя дополнить обращение</summary>
+                <label>Что нужно уточнить<textarea value={note} maxLength={500} onChange={event => setNote(event.target.value)} /></label>
+                <div className="console-actions">{revisionActions()}</div>
+              </details>
             </div>}
             {canAct && mustCall && !callOpen && <div className="console-fields console-next-action">
               <strong>Следующий шаг — позвонить гостю</strong>
@@ -635,23 +688,38 @@ export function RestaurantApp() {
             </div>}
             {canAct && !mustCall && !callOpen && <div className="console-fields console-next-action">
               <strong>{offerAfterReview ? 'Следующий шаг — подготовить варианты для гостя' : 'Следующий шаг — принять решение'}</strong>
-              <label>Комментарий к решению или причина отказа<textarea value={note} onChange={event => setNote(event.target.value)} /></label>
-              {resolution.permitted?.bonus !== false && <label>Изменить сумму баллов<input type="number" min="1" max="100000" value={customPoints}
+              <label>Комментарий к решению, запрос уточнений или причина отказа<textarea value={note} maxLength={500} onChange={event => setNote(event.target.value)} /></label>
+              {offerAfterReview && compensationOptions.length > 0 && <fieldset className="console-fields">
+                <legend>Варианты для гостя</legend>
+                {compensationOptions.map(choice => {
+                  const label = { bonus: 'Баллы', delivery: 'Довезти блюдо', refund: 'Денежный возврат' }[choice]
+                  return compensationOptions.length === 1 ? <span key={choice}>{label}</span>
+                    : <Toggle key={choice} label={label} checked={selectedCompensations.includes(choice)} onChange={checked =>
+                      setOfferSelection(checked ? compensationOptions.filter(option => option === choice || selectedCompensations.includes(option))
+                        : selectedCompensations.filter(option => option !== choice))} />
+                })}
+              </fieldset>}
+              {offerAfterReview && selectedCompensations.includes('delivery') && <p>Позиции для довоза по обращению гостя: {redeliveryItems(resolution)}.</p>}
+              {resolution.permitted?.bonus !== false && (!offerAfterReview || selectedCompensations.includes('bonus')) && <label>Изменить сумму баллов<input type="number" min="1" max="100000" value={customPoints}
                 placeholder={String(resolution.reviewPreferences?.points ?? 0)} onChange={event => setCustomPoints(event.target.value)} /></label>}
               <div className="console-actions">
-                {!resolution.assignee && <button className="console-secondary" disabled={busy} onClick={() => act('assign')}>Взять в работу</button>}
-                {(offerAfterReview ? mayOfferCompensation : resolution.permitted?.bonus !== false) && <button className="console-primary" disabled={busy} onClick={() => act(offerAfterReview ? 'offers-ready' : 'approved')}>
+                {(offerAfterReview ? compensationOptions.length > 0 : resolution.permitted?.bonus !== false) && <button className="console-primary" disabled={busy || (offerAfterReview && !selectedCompensations.length)} onClick={() => act(offerAfterReview ? 'offers-ready' : 'approved')}>
                   {offerAfterReview ? 'Предложить компенсацию' : 'Начислить баллы'}</button>}
+                {revisionActions()}
                 {canRequestReviewPhoto(resolution) && <button className="console-secondary" disabled={busy} onClick={() => act('photo-requested', note)}>Запросить фото</button>}
                 {canCall && <button className="console-secondary" disabled={busy} onClick={openCall}>{resolution.missedCallCount ? 'Повторить звонок' : 'Уточнить по телефону'}</button>}
                 <button className="console-secondary" disabled={busy || !note.trim()} onClick={() => act('declined', note)}>Отказать с причиной</button>
               </div>
+              {resolution.clarificationReceivedAt && compensationOptions.length > 0 && <div className="console-fields">
+                {compensationSelect('Прямая компенсация после уточнения', 'Выберите компенсацию')}
+                <button className="console-secondary" disabled={busy || !directCompensation} onClick={() => act('compensate')}>Применить компенсацию</button>
+              </div>}
             </div>}
             {nextStatus && <p>Довоз в работе у службы доставки. Статус обновляет курьер.</p>}
           </>}
         </Panel>
       </div>}
-      {section === 'Результаты' && <>
+      {activeSection === 'Результаты' && <>
         <Panel title="Показатели по тестовым обращениям">
           <div className="console-form">
             <label>Период<select value={period} onChange={event => setPeriod(event.target.value)}><option value="all">За весь период</option><option value="7">7 дней</option><option value="30">30 дней</option><option value="custom">Выбрать даты</option></select></label>
@@ -681,17 +749,21 @@ export function RestaurantApp() {
           })}</ul> : <p>В выбранном периоде пока нет обращений.</p>}
         </Panel>
       </>}
-      {section === 'Результаты пилота' && <PilotResults observations={data.pilot ?? []} />}
+      {activeSection === 'Результаты пилота' && <>
+        {!saved.pilotActive && saved.pilotStartedAt && <p className="console-warning">Пилот завершён. Если запустить его снова, текущая статистика обнулится.</p>}
+        <PilotResults key={saved.pilotStartedAt ?? 'example'} observations={data.pilot ?? []}
+          live={Boolean(saved.pilotStartedAt && saved.pilotStartedAt !== demoCompletedPilot)} />
+      </>}
     </main>
     <footer className="console-tester">
       <button type="button" className="console-tester-toggle" aria-expanded={testerOpen} aria-controls="restaurant-tester"
         onClick={() => setTesterOpen(!testerOpen)}>Инструменты тестировщика <span aria-hidden="true">{testerOpen ? '−' : '+'}</span></button>
       {testerOpen && <div id="restaurant-tester" className="console-tester-content">
-        {manager && <>
+        {manager && connected && <>
         <p>Тестовая точка и опоздание применяются в обеих гостевых вкладках этого браузера.</p>
         <div className="console-form">
           <label>Точка гостевого заказа<select value={saved.demoPointId} disabled={busy} onChange={event => changeDemo({ demoPointId: event.target.value as PointId })}>
-            {demoPoints.map(point => <option key={point.id} value={point.id}>{point.label} · {groupLabels[saved.pilotGroups[point.id]]}</option>)}
+            {imported.map(point => <option key={point.id} value={point.id}>{point.label} · {groupLabels[saved.pilotGroups[point.id]]}</option>)}
           </select></label>
           <label>Опоздание тестового заказа<select value={saved.demoDelayMinutes} disabled={busy} onChange={event => changeDemo({ demoDelayMinutes: Number(event.target.value) })}>
             <option value={0}>Вовремя</option><option value={10}>10 мин.</option><option value={20}>20 мин.</option><option value={40}>40 мин.</option>
@@ -703,10 +775,17 @@ export function RestaurantApp() {
         </div>
         </>}
         <div className="console-actions">
-          <button className="console-secondary" type="button" onClick={() => { openQueue('work'); window.scrollTo(0, 0) }}>Проверить ручное решение</button>
-          <button className="console-secondary" type="button" onClick={() => { openQueue('open', 'Довоз'); window.scrollTo(0, 0) }}>Проверить статусы довоза</button>
-          <button className="console-secondary" type="button" onClick={() => { openQueue('open', 'Ждём фото'); window.scrollTo(0, 0) }}>Проверить запрос фото</button>
-          {manager && <button className="console-secondary" type="button" disabled={busy} onClick={() => {
+          {manager && saved.pilotActive && saved.pilotGroups[saved.demoPointId] === 'control' && imported.some(point => point.id === saved.demoPointId) &&
+            <button className="console-secondary" disabled={busy} onClick={() => void perform(async () => {
+              setData(await api.recordPilotControl())
+            }, 'Доставка контрольного заказа учтена.')}>Учесть контрольный заказ</button>}
+          <button className="console-secondary" type="button" disabled={!connected} onClick={() => { openQueue('work'); window.scrollTo(0, 0) }}>Проверить ручное решение</button>
+          <button className="console-secondary" type="button" disabled={!connected} onClick={() => { openQueue('open', 'Довоз'); window.scrollTo(0, 0) }}>Проверить статусы довоза</button>
+          <button className="console-secondary" type="button" disabled={!connected} onClick={() => { openQueue('open', 'Ждём фото'); window.scrollTo(0, 0) }}>Проверить запрос фото</button>
+          <a className="console-tester-guest" href={guestUrl} target="_blank" rel="noreferrer">Гостевой заказ ↗</a>
+        </div>
+        <div className="console-actions console-tester-resets" aria-label="Сброс демо">
+          {manager && <button className="console-secondary" type="button" disabled={busy || !connected} onClick={() => {
             void perform(async () => {
               applySaved(await api.saveRestaurant({ ...saved, settings: initialSettings }))
               clearTest()
@@ -718,19 +797,38 @@ export function RestaurantApp() {
             }
           }}>Очистить ручные прогоны</button>}
           <button className="console-secondary" type="button" disabled={busy} onClick={() => {
-            if (window.confirm('Вернуть тестовые обращения к исходным статусам?')) {
-              void perform(async () => { setData(await api.resetSampleCases()); filterCases('Все', '') }, 'Исходные статусы тестовых обращений восстановлены.')
+            if (window.confirm('Вернуть исходные статусы и таймеры тестовых обращений?')) {
+              void perform(async () => {
+                const next = await api.resetSampleCases()
+                savedRef.current = next.state
+                setData(next)
+                setNow(Date.now())
+                filterCases('Все', '')
+              }, 'Исходные статусы и таймеры тестовых обращений восстановлены.')
             }
           }}>Сбросить статусы тестовых обращений</button>
-          <a className="console-tester-guest" href={guestUrl} target="_blank" rel="noreferrer">Гостевой заказ ↗</a>
+          {manager && <button className="console-secondary console-full-reset" type="button" disabled={busy} onClick={() => {
+            if (!window.confirm('Вернуть всё демо к исходному состоянию? Настройки, изменения обращений и ручные прогоны этого браузера будут сброшены.')) return
+            void perform(async () => {
+              const next = await api.restoreDemoDefaults()
+              applySaved(next.state)
+              setData(next)
+              openQueue('work')
+              setManager(true); setSection('Подключение'); setNow(Date.now())
+              clearTest()
+              setKey(''); setConnectionFeedback(undefined); setSmsKey(''); setSmsFeedback('')
+              setPeriod('all'); setDateFrom(''); setDateTo(''); setPointFilter('all')
+              setReason('missing-extra'); setSampleItem(''); setSampleQuantity(1); setSampleDelay(20); setSamplePhoto(false); setSampleWhole(false)
+            }, 'Исходное состояние восстановлено. Пилот завершён, возвращены исходные результаты.')
+          }}>Вернуть исходное состояние</button>}
         </div>
-        {section === 'Обращения' && nextStatus && <div className="console-actions">
+        {activeSection === 'Обращения' && nextStatus && <div className="console-actions">
           <span>Имитировать действие курьера:</span>
           <button className="console-secondary" disabled={busy} onClick={() => act('redelivery', nextStatus)}>{redeliveryStatuses[nextStatus].title}</button>
           {redelivery === 'searching' && <button className="console-secondary" disabled={busy} onClick={() => act('redelivery','waiting')}>Курьер не найден</button>}
           {redelivery === 'on-way' && <button className="console-secondary" disabled={busy} onClick={() => act('redelivery','delayed')}>Показать задержку</button>}
         </div>}
-        {section === 'Обращения' && orderView?.synthetic && resolution?.reviewOutcome?.status === 'photo-requested' &&
+        {activeSection === 'Обращения' && orderView?.synthetic && resolution?.reviewOutcome?.status === 'photo-requested' &&
           <button type="button" className="console-secondary console-load-more" disabled={busy} onClick={() => act('sample-photo')}>В демо прикрепить фото за гостя</button>}
         {(notice || error) && <p className={error ? 'console-error' : 'console-success'}>{error || notice}</p>}
       </div>}

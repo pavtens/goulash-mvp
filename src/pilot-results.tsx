@@ -7,10 +7,11 @@ const rubles = new Intl.NumberFormat('ru-RU', { style: 'currency', currency: 'RU
 const decimal = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 1 })
 
 function summarize(rows: PilotObservation[], staffHour: number) {
-  const guests = new Set(rows.map(row => row.guestId)).size
+  const guests = new Set(rows.flatMap(row => row.guestId ? [row.guestId] : [])).size
   const returningGuests = new Set<string>()
   const ordersById = new Map<string, PilotObservation['repeatOrders'][number]>()
   for (const row of rows) {
+    if (!row.guestId) continue
     for (const order of row.repeatOrders) {
       const daysAfterComplaint = (Date.parse(order.date) - Date.parse(row.date)) / 86400000
       if (daysAfterComplaint > 0 && daysAfterComplaint <= 30) {
@@ -34,7 +35,7 @@ function summarize(rows: PilotObservation[], staffHour: number) {
     netPerGuest: guests ? net / guests : undefined }
 }
 
-export function PilotResults({ observations }: { observations: PilotObservation[] }) {
+export function PilotResults({ observations, live }: { observations: PilotObservation[]; live: boolean }) {
   const [point, setPoint] = useState('')
   const [staffHour, setStaffHour] = useState(480)
   const [serviceFee, setServiceFee] = useState(0)
@@ -46,7 +47,7 @@ export function PilotResults({ observations }: { observations: PilotObservation[
   const controlAtPilotVolume = control.netPerGuest === undefined ? undefined : control.netPerGuest * pilot.guests
   const rows: { label: string; value: (group: ReturnType<typeof summarize>) => string | number }[] = [
     { label: 'Доставлено заказов', value: group => group.delivered.toLocaleString('ru-RU') },
-    { label: 'Проблемные заказы', value: group => group.delivered ? group.guests + ' (' + decimal.format(100 * group.guests / group.delivered) + '%)' : '—' },
+    { label: 'Проблемные заказы', value: group => group.delivered ? group.guests + ' (' + decimal.format(100 * group.guests / group.delivered) + '%)' : 0 },
     { label: 'Гости, которые вернулись за 30 дней', value: group => group.guests ? group.returning + ' из ' + group.guests + ' (' + decimal.format(group.repeatRate!) + '%)' : '—' },
     { label: 'Всего повторных заказов этих гостей', value: group => group.repeats },
     { label: 'Маржа повторных заказов', value: group => money(group.revenue - group.orderCosts) },
@@ -60,15 +61,16 @@ export function PilotResults({ observations }: { observations: PilotObservation[
   return <>
     <section className="console-panel">
       <h2>Расчёт выгоды ресторана</h2>
-      <p>Данные демопилота · средний чек {money(demoAverageCheck)}. Повторные заказы считаем за 30 дней по всей сети и относим к точке проблемного заказа.</p>
+      <p>{live ? 'Ручные прогоны последнего запуска. Учитываются проведённые заказы, обращения и выданные компенсации. Повторные заказы, расходы на довоз и время сотрудников в ручных прогонах не моделируются.'
+        : 'Результаты завершённого демопилота · средний чек ' + money(demoAverageCheck) + '. Повторные заказы считаются за 30 дней по всей сети.'}</p>
       <div className="console-preview">
-        <strong>Расчётный эффект на объёме пилота · {money(effect)}</strong>
-        <span>{effect === undefined ? 'Для сравнения нужны данные обеих групп.' : money(pilot.net) + ' (итог пилота) − ' + money(controlAtPilotVolume) + ' (контроль на том же объёме) − ' + money(serviceFee) + ' (сервис) = ' + money(effect)}</span>
+        <strong>Расчётный эффект на объёме пилота · {money(live ? undefined : effect)}</strong>
+        <span>{live ? 'Для расчёта эффекта нужны повторные заказы и фактические затраты обеих групп.' : effect === undefined ? 'Для сравнения нужны данные обеих групп.' : money(pilot.net) + ' (итог пилота) − ' + money(controlAtPilotVolume) + ' (контроль на том же объёме) − ' + money(serviceFee) + ' (сервис) = ' + money(effect)}</span>
       </div>
-      <div className="console-grid console-pilot-costs">
+      {!live && <div className="console-grid console-pilot-costs">
         {cost('Час работы сотрудника, ₽', staffHour, setStaffHour)}
         {cost('Стоимость сервиса за пилот, ₽', serviceFee, setServiceFee)}
-      </div>
+      </div>}
     </section>
     <section className="console-panel">
       <h2>Пилот и контроль</h2>
@@ -77,10 +79,11 @@ export function PilotResults({ observations }: { observations: PilotObservation[
       <div className="console-table-wrap">
         <table className="console-table">
           <thead><tr><th>Показатель</th>{(['pilot','control'] as PilotGroup[]).map(group => <th key={group}>{groupLabels[group]}</th>)}</tr></thead>
-          <tbody>{rows.map(row => <tr key={row.label}><th scope="row">{row.label}</th>{groups.map((group, index) => <td key={index}>{row.value(group)}</td>)}</tr>)}</tbody>
+          <tbody>{(live ? [...rows.slice(0, 2), { label: 'Выданные компенсации', value: (group: typeof pilot) => money(group.serviceCost) }] : rows)
+            .map(row => <tr key={row.label}><th scope="row">{row.label}</th>{groups.map((group, index) => <td key={index}>{row.value(group)}</td>)}</tr>)}</tbody>
         </table>
       </div>
-      <p>Маржа = выручка повторных заказов − их переменные затраты. Итог = маржа − компенсации, довоз и время сотрудников. Для сопоставления делим итог контроля на число его гостей с жалобой и умножаем на число таких гостей в пилоте.</p>
+      {!live && <p>Маржа = выручка повторных заказов − их переменные затраты. Итог = маржа − компенсации, довоз и время сотрудников. Для сопоставления делим итог контроля на число его гостей с жалобой и умножаем на число таких гостей в пилоте.</p>}
     </section>
   </>
 }

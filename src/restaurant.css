@@ -71,6 +71,8 @@
 .console-tester-content p { margin:6px 0 10px; }
 .console-tester-content a { color:#b5eee4; }
 .console-tester-guest { margin-inline-start:auto; }
+.console-tester-resets { margin-top:14px; padding-top:12px; border-top:1px solid #47716e; }
+.console-full-reset { color:#8d2b24; background:#fff0eb; border-color:#e7ad9f; }
 .console-pilot-costs { margin-top:14px; }
 .console-warning { padding:8px 10px; border-radius:7px; background:#fff0d4; color:#704712; }
 .console-queue-tabs { margin:0 0 12px; }
