@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react'
-import { api, awardedPoints, availableCompensations, canRequestClarificationPhoto, canRequestReviewPhoto, isItemEligible, orderCompensationRoom, reasonLabel, reasons, redeliveryItems, redeliveryStatuses, reviewRefundAmount, type CompensationChoice, type Reason, type RestaurantOverview } from './api'
+import { api, awardedPoints, availableCompensations, canRequestClarificationPhoto, canRequestReviewPhoto, isItemEligible, orderCompensationRoom, reasonLabel, reasons, redeliveryItems, redeliveryStatuses, reviewLines, reviewRefundAmount, type CompensationChoice, type Reason, type RestaurantOverview } from './api'
 import { callRequired, caseHandle, demoCompletedPilot, demoPoints, groupLabels, demoStatus, demoStorageKeys, guestWaitText, importedDemoPoints, needsRestaurantAction, needsRiskReview, percentageReasons, pilotPhase, readyPilotGroups, usableChannels, initialSettings, type Channel, type ComplaintRule, type NetworkScenario, type PilotGroup, type PointId, type RestaurantSettings, type RestaurantState } from './restaurant-settings'
 import { reportDate } from './demo-statistics'
 import { PilotResults } from './pilot-results'
@@ -191,6 +191,10 @@ export function RestaurantApp() {
   const directAmountInvalid = (directCompensation === 'bonus' && invalidPoints) || (directCompensation === 'refund' && invalidRefund)
   const redelivery = resolution?.redeliveryStatus ?? 'searching'
   const nextStatus = resolution && (resolution.option.id === 'delivery' || resolution.redeliveryStatus) ? redeliveryStatuses[redelivery].next : undefined
+  const reviewOpen = resolution?.option.id === 'review' && !['approved', 'declined'].includes(resolution.reviewOutcome?.status ?? '')
+  const deliveryScope = resolution?.combined?.deliveryRequest
+  const deliveryItems = resolution && compensationOptions.includes('delivery') ? redeliveryItems(resolution, true) : ''
+  const reviewItems = resolution ? reviewLines(resolution).map(line => line.item).filter((item, index, list) => list.indexOf(item) === index).join(', ') : ''
   const remainingTime = deadlineTime(resolution?.dueAt) - now
   const overdue = work.filter(({ view }) => view.resolution?.dueAt && Date.parse(view.resolution.dueAt) <= now).length
   const dueSoon = work.filter(({ view }) => {
@@ -362,6 +366,10 @@ export function RestaurantApp() {
         const next = await api.restaurantAction(action, detail, manager, points, id, offers, compensation, refund)
         setCaseId(id)
         setData(next)
+        const updatedCase = [next.current, ...next.archive].find(item => caseHandle(item) === id)?.resolution
+        if (queue === 'work' && action === 'delivery' && updatedCase && !needsRestaurantAction(updatedCase)) {
+          setQueue('open'); setFilter('Все'); setReasonFilter('')
+        }
         setDirectCompensation('')
         setCustomPoints(''); setCustomRefund('')
         if (isCall) {
@@ -728,6 +736,8 @@ export function RestaurantApp() {
             }}>
             <strong>Заказ № {view.order.number}</strong><span>{demoStatus(view.resolution!)}</span>
             <small>{view.resolution!.reasons?.map(reasonLabel).join(', ') || view.resolution!.option.title}</small>
+            {view.resolution!.option.id === 'review' && view.resolution!.redeliveryStatus && !['Довоз', 'Доставлено'].includes(demoStatus(view.resolution!)) &&
+              <small>Довоз: {redeliveryItems(view.resolution!)}</small>}
             {view.resolution!.refundReceived && <small>Возврат {view.resolution!.refundAmount?.toLocaleString('ru-RU')} ₽</small>}
             {needsRiskReview(view.resolution!.networkRisk) && <small className="console-soon">Есть сигналы антифрода</small>}
             {urgency && <strong className={remaining <= 0 ? 'console-urgent' : 'console-soon'}>{urgency}</strong>}
@@ -757,7 +767,7 @@ export function RestaurantApp() {
               <div><dt>Выбор гостя</dt><dd>{resolution.option.title}</dd></div>
               {resolution.refundReceived && <div><dt>Денежный возврат</dt><dd>{resolution.refundAmount?.toLocaleString('ru-RU')} ₽ на исходный способ оплаты</dd></div>}
               {!!resolution.requestedDelivery?.length && <div><dt>Гость просит довезти</dt><dd>{resolution.requestedDelivery.join(', ')}</dd></div>}
-              {resolution.combined && <div><dt>Решения по позициям</dt><dd>{resolution.combined.summary.join('; ')}</dd></div>}
+              {Boolean(resolution.combined?.summary.length) && <div><dt>Выполненные решения</dt><dd>{resolution.combined!.summary.join('; ')}</dd></div>}
               {waiting && compensationOptions.includes('bonus') && <div><dt>Рекомендация по баллам</dt><dd>{recommendedPoints} баллов</dd></div>}
               {waiting && compensationOptions.includes('refund') && recommendedRefund > 0 && <div><dt>Рекомендация по возврату</dt><dd>{recommendedRefund} ₽</dd></div>}
               {timing && <div><dt>Тайминги доставки</dt><dd>Ожидание курьера {timing.waitForCourierMinutes ?? '—'} мин. · в пути {timing.inTransitMinutes ?? '—'} мин. · опоздание {timing.lateByMinutes ?? '—'} мин.</dd></div>}
@@ -767,6 +777,25 @@ export function RestaurantApp() {
               {line.receivedItem ? 'Заказали: ' : ''}{line.item} · {line.quantity} шт.
               {line.receivedItem && <div>Получили: {line.receivedItem}</div>}
             </li>)}</ul>}
+            {resolution.redeliveryStatus && <section className="console-next-action" aria-label="Довоз">
+              <strong>{redeliveryStatuses[resolution.redeliveryStatus].title}</strong>
+              {redeliveryItems(resolution) && <p>Позиции в довозе: {redeliveryItems(resolution)}.</p>}
+            </section>}
+            {reviewOpen && resolution.combined?.review && <section className="console-next-action" aria-label="Решения по позициям">
+              <strong>{waiting ? 'Позиции, по которым нужно решение' : 'Позиции на рассмотрении'}</strong>
+              <ul>{(resolution.combined.reviewGroups ?? [{
+                ...resolution.combined.review, permitted: resolution.permitted,
+              }]).map(group => <li key={group.reasons.join(':')}>
+                <strong>{group.lines.length ? group.lines.map(line => line.item).join(', ') : group.reasons.map(reasonLabel).join(', ')}</strong>
+                <span> · {group.reasons.map(reasonLabel).join(', ')}</span>
+                {group.permitted && <div>По правилам доступны: {[
+                  group.permitted.delivery && group.lines.length > 0 && 'довоз',
+                  (group.permitted.bonus && room.bonus > 0) && 'баллы',
+                  (group.permitted.refund && room.refund > 0) && 'денежный возврат',
+                ].filter(Boolean).join(', ') || 'уточнение или решение сотрудника'}.</div>}
+              </li>)}</ul>
+              {deliveryItems && deliveryScope?.remaining && <p>В довоз уйдёт: {deliveryItems}. Отдельно нужно решить: {deliveryScope.remaining.lines.map(line => line.item).join(', ') || deliveryScope.remaining.reasons.map(reasonLabel).join(', ')}.</p>}
+            </section>}
             {resolution.comment && <p className="console-preview complaint-comment-text">{resolution.comment}</p>}
             {resolution.clarifications?.map((message, index) => <p key={index} className="console-preview">Уточнение гостя: {message}</p>)}
             {Boolean(resolution.photos?.length || resolution.clarificationPhotos?.length) && <div className="console-photos">{[...(resolution.photos ?? []), ...(resolution.clarificationPhotos ?? [])].map((photo,index) => {
@@ -811,14 +840,14 @@ export function RestaurantApp() {
               {offerAfterReview && compensationOptions.length > 0 && <fieldset className="console-fields">
                 <legend>Варианты для гостя</legend>
                 {compensationOptions.map(choice => {
-                  const label = { bonus: 'Баллы', delivery: 'Довезти блюдо', refund: 'Денежный возврат' }[choice]
+                  const label = { bonus: 'Баллы', delivery: 'Довезти · ' + deliveryItems, refund: 'Денежный возврат' }[choice]
                   return compensationOptions.length === 1 ? <span key={choice}>{label}</span>
                     : <Toggle key={choice} label={label} checked={selectedCompensations.includes(choice)} onChange={checked =>
                       setOfferSelection(checked ? compensationOptions.filter(option => option === choice || selectedCompensations.includes(option))
                         : selectedCompensations.filter(option => option !== choice))} />
                 })}
               </fieldset>}
-              {compensationOptions.includes('delivery') && <p>Позиции для довоза по обращению гостя: {redeliveryItems(resolution, true)}.</p>}
+              {reviewItems && !deliveryItems && resolution.combined?.review && <p>Решение по компенсации для: {reviewItems}.</p>}
               {compensationOptions.includes('bonus') && (!offerAfterReview || selectedCompensations.includes('bonus') || directCompensation === 'bonus') && compensationAmountField('bonus')}
               {(offerAfterReview && selectedCompensations.includes('refund') || directCompensation === 'refund') && compensationAmountField('refund')}
               <div className="console-actions">
@@ -827,7 +856,7 @@ export function RestaurantApp() {
                     (selectedCompensations.includes('refund') && invalidRefund) : invalidPoints)} onClick={() => act(offerAfterReview ? 'offers-ready' : 'approved')}>
                   {offerAfterReview ? 'Предложить компенсацию' : 'Начислить баллы'}</button>}
                 {compensationOptions.includes('delivery') && <button className="console-secondary" disabled={busy}
-                  onClick={() => act('delivery')}>Передать в довоз</button>}
+                  onClick={() => act('delivery')}>Передать в довоз · {deliveryItems}</button>}
                 {revisionActions()}
                 {canRequestReviewPhoto(resolution) && <button className="console-secondary" disabled={busy} onClick={() => act('photo-requested', note)}>Запросить фото</button>}
                 {canCall && <button className="console-secondary" disabled={busy} onClick={openCall}>{resolution.missedCallCount ? 'Повторить звонок' : 'Уточнить по телефону'}</button>}
@@ -838,7 +867,7 @@ export function RestaurantApp() {
                 <button className="console-secondary" disabled={busy || !directCompensation || directAmountInvalid} onClick={() => act('compensate')}>Применить компенсацию</button>
               </div>}
             </div>}
-            {nextStatus && <p>Довоз в работе у службы доставки. Статус обновляет курьер.</p>}
+            {nextStatus && <p>Статус довоза обновляет курьер.</p>}
           </>}
         </Panel>
       </div>}

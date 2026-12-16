@@ -216,6 +216,9 @@ export function restaurantPhotoInstruction(ids: Reason[], settings: RestaurantSe
 export function demoStatus(resolution: Resolution) {
   if (resolution.option.id === 'delivery') return resolution.redeliveryStatus === 'delivered' ? 'Доставлено' : 'Довоз'
   if (resolution.option.id !== 'review') return resolution.refundReceived ? 'Возврат оформлен' : 'Решено'
+  if (resolution.redeliveryStatus && ['approved', 'declined'].includes(resolution.reviewOutcome?.status ?? '')) {
+    return resolution.redeliveryStatus === 'delivered' ? 'Доставлено' : 'Довоз'
+  }
   switch (resolution.reviewOutcome?.status) {
     case 'declined': return 'Отказ'
     case 'approved': return 'Решено'

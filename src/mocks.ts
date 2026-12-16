@@ -1,7 +1,7 @@
 import { getResponse, delay, http, HttpResponse } from 'msw'
 import { apiUrl, awardedPoints, availableCompensations, canRequestClarificationPhoto, canRequestReviewPhoto, commentReasons, incompatible, missingComplaintComment, isItemEligible, isGroupReview, isMonetaryChoice, isRevisionRequest, orderCompensationRoom, reasonLabel, reasons, redeliveryStatuses, reviewRefundAmount, sharedReviewGroups, type CompensationChoice, type CompensationSelections, type Option, type OrderView, type Ratings, type RuleTestInput, type RedeliveryStatus, type Report, type Resolution, type ReviewScope, type ReviewStatus } from './api'
 import { checkDeliveryTiming, missingItemsPoints, refundForPositions } from './restaurant-rules'
-import { callRequired, caseHandle, demoCompletedPilot, demoNetworkScenarios, demoPoints, demoStorageKeys, guestWaitText, importedDemoPoints, needsRestaurantAction, needsRiskReview, pilotPhase, readyPilotGroups, responseMinutes, usableChannels, initialGroups, initialSettings, normalizeSettings, restaurantPhotoInstruction, type RestaurantSettings, type RestaurantState } from './restaurant-settings'
+import { callRequired, caseHandle, demoCompletedPilot, demoStatus, demoNetworkScenarios, demoPoints, demoStorageKeys, guestWaitText, importedDemoPoints, needsRestaurantAction, needsRiskReview, pilotPhase, readyPilotGroups, responseMinutes, usableChannels, initialGroups, initialSettings, normalizeSettings, restaurantPhotoInstruction, type RestaurantSettings, type RestaurantState } from './restaurant-settings'
 import { createDemoStatistics, demoEvidence, reportDate } from './demo-statistics'
 
 const initial: OrderView = {
@@ -25,6 +25,8 @@ const initial: OrderView = {
 
 const storageKey = demoStorageKeys.order
 const archiveKey = storageKey + ':archive'
+const orderCounterKey = storageKey + ':number-counter'
+const orderNumberMigrationKey = storageKey + ':unique-order-numbers'
 const sampleEditsKey = demoStorageKeys.sampleEdits
 const defaultRestaurant: RestaurantState = {
   settings: initialSettings, connection: 'unconnected', loyalty: true, pilotGroups: initialGroups, pilotActive: false,
@@ -130,12 +132,35 @@ function markPilotOrder(view: OrderView, state = readRestaurant()): OrderView {
   return { ...view, pilotOrder: { run: state.pilotStartedAt, id: Date.now() + ':' + Math.random(), group, at: new Date().toISOString() } }
 }
 
+function nextDemoOrderNumber() {
+  const number = Math.max(10000, Number(localStorage.getItem(orderCounterKey)) || 0) + 1
+  localStorage.setItem(orderCounterKey, String(number))
+  return String(number)
+}
+
+function migrateOrderNumbers() {
+  const archive = readArchive()
+  const reserved = new Set<string>(demoPoints.map(point => point.number))
+  let changed = false
+  for (const entry of archive) {
+    if (reserved.has(entry.order.number)) {
+      entry.order = { ...entry.order, number: nextDemoOrderNumber() }
+      changed = true
+    }
+    reserved.add(entry.order.number)
+  }
+  if (changed) localStorage.setItem(archiveKey, JSON.stringify(archive))
+  localStorage.setItem(orderNumberMigrationKey, '1')
+}
+
 function archiveOrder(view: OrderView) {
   const run = readRestaurant().pilotStartedAt
   const history = [view, ...readArchive()]
-  const currentPilot = history.filter(item => item.pilotOrder && item.pilotOrder.run === run)
-  const otherOrders = history.filter(item => !item.pilotOrder || item.pilotOrder.run !== run).slice(0, 30)
-  localStorage.setItem(archiveKey, JSON.stringify([...currentPilot, ...otherOrders]))
+  const keep = (item: OrderView) => (item.pilotOrder && item.pilotOrder.run === run) ||
+    (item.resolution && !['Решено', 'Отказ', 'Доставлено', 'Возврат оформлен'].includes(demoStatus(item.resolution)))
+  const continuing = history.filter(keep)
+  const recent = history.filter(item => !keep(item)).slice(0, 30)
+  localStorage.setItem(archiveKey, JSON.stringify([...continuing, ...recent]))
 }
 function currentOrderKey(point = readRestaurant().demoPointId) {
   return point === 'central' ? storageKey : storageKey + ':' + point
@@ -170,8 +195,8 @@ function read(state = readRestaurant()): OrderView {
     : timeline
   const view = {
     ...stored,
-    orderContext: [point.id, localStorage.getItem(demoStorageKeys.reset) ?? '', localStorage.getItem(currentOrderKey(point.id) + ':version') ?? ''].join(':'),
-    order: { ...stored.order, number: point.number, restaurant: state.settings.brand, deliveryTimeline },
+    orderContext: [point.id, localStorage.getItem(demoStorageKeys.reset) ?? '', stored.demoRevision ?? localStorage.getItem(currentOrderKey(point.id) + ':version') ?? ''].join(':'),
+    order: { ...stored.order, number: saved ? stored.order.number : point.number, restaurant: state.settings.brand, deliveryTimeline },
     pointId: point.id,
     settings: state.settings,
     delayedOrderCompensation: state.demoDelayMinutes > 0 ? 200 : undefined,
@@ -188,13 +213,20 @@ function save(view: OrderView) {
   localStorage.setItem(currentOrderKey(view.pointId), JSON.stringify(view))
 }
 
-export function resetDemo() {
-  const current = read()
-  if (current.resolution || current.pilotOrder) {
-    archiveOrder({ ...current, resolution: current.resolution && { ...current.resolution, photos: undefined, clarificationPhotos: undefined } })
+function resetDemo(current: OrderView) {
+  const received = Boolean(current.resolution || current.pilotOrder)
+  const key = currentOrderKey(current.pointId)
+  const previous = localStorage.getItem(key)
+  save({ ...initial, pointId: current.pointId, demoRevision: crypto.randomUUID(),
+    order: { ...initial.order, number: received ? nextDemoOrderNumber() : current.order.number } })
+  try {
+    if (received) archiveOrder(current)
+  } catch (issue) {
+    if (previous !== null) localStorage.setItem(key, previous)
+    else localStorage.removeItem(key)
+    throw issue
   }
-  localStorage.setItem(currentOrderKey() + ':version', crypto.randomUUID())
-  localStorage.removeItem(currentOrderKey())
+  return read()
 }
 
 export function restoreDemo(view: OrderView, expected: OrderView) {
@@ -240,12 +272,13 @@ export function updateDemoReview(status: ReviewStatus | 'submitted-photo' | 'del
         ...(remaining && {
           option: { ...reviewOffers, id: 'review' as const },
           offeredCompensations: undefined,
-          permitted: remaining.permitted && { ...remaining.permitted, delivery: false },
+          permitted: remaining.permitted,
           reviewPreferences: { photoAttached: Boolean(resolution.photos?.length), points: remaining.points ?? 0, preferred: 'offers' as const },
           dueAt: new Date(Date.parse(updatedAt) + settings.offersMinutes * 60000).toISOString(),
           waitText: guestWaitText(settings, 'offers'),
         }),
         combined: combined && { ...combined, deliveryRequest: undefined, review: remaining ?? combined.review,
+          reviewGroups: remaining ? combined.reviewGroups?.filter(group => group.reasons.some(reason => remaining.reasons.includes(reason))) : undefined,
           deliveryLines: [...(resolution.redeliveryStatus && resolution.redeliveryStatus !== 'delivered' ? combined.deliveryLines : []), ...(requested?.lines ?? combined.review?.lines ?? [])], deliveryCanSwitchToBonus: requested?.canSwitchToBonus } },
     }
     publish(updated)
@@ -452,6 +485,7 @@ function combineSelections(report: Report, view: OrderView, groups: NonNullable<
   const requestedDelivery: string[] = []
   const requestedReasons: Report['reasons'] = []
   const eligibleDeliveryReasons: Report['reasons'] = []
+  const reviewGroups: NonNullable<typeof combined.reviewGroups> = []
   let callbackRequested = false
   let deliveryPoints = 0
   let canReplaceDelivery = true
@@ -462,6 +496,10 @@ function combineSelections(report: Report, view: OrderView, groups: NonNullable<
     const lines = report.lines.filter(line => reasons.includes(line.reason))
     const amounts = decision({ ...report, reasons, lines }, view, false)
     const wantsDelivery = waitForDelivery && (choice === 'delivery' || isPendingDelivery(group))
+    if (wantsDelivery || isGroupReview(choice)) {
+      reviewGroups.push({ reasons, lines: resolutionLines(lines, view),
+        permitted: { ...amounts.permitted, delivery: group.canRequestDelivery } })
+    }
     if (wantsDelivery) {
       requestedDelivery.push(group.items)
       requestedReasons.push(...reasons)
@@ -488,6 +526,7 @@ function combineSelections(report: Report, view: OrderView, groups: NonNullable<
   const pendingLines = report.lines.filter(line => pendingReasons.includes(line.reason))
   const review = pendingReasons.length ? decision({ ...report, reasons: pendingReasons, lines: pendingLines }, view, false) : undefined
   if (review) {
+    combined.reviewGroups = reviewGroups
     const paidTotal = view.order.items.reduce((sum, item) => sum + item.price * item.quantity, 0)
     combined.review = { reasons: pendingReasons, lines: resolutionLines(pendingLines, view),
       refundAmount: Math.min(review.refundAmount, Math.max(0, paidTotal - combined.refundAmount)) }
@@ -585,6 +624,13 @@ export const handlers = [
     if (!allowed(request)) return expired()
     const view = read()
     return HttpResponse.json({ ...view, resolution: guestResolution(view.resolution) })
+  }),
+  http.put(apiUrl + 'order/restart', async ({ request }) => {
+    if (!allowed(request)) return expired()
+    const { orderContext } = await request.json() as { orderContext?: string }
+    const current = read()
+    if (current.orderContext !== orderContext) return invalid('Заказ уже обновился. Попробуйте ещё раз.')
+    return HttpResponse.json(resetDemo(current))
   }),
   http.put(apiUrl + 'rating', async ({ request }) => {
     if (!allowed(request)) return expired()
@@ -987,8 +1033,12 @@ export const handlers = [
 export async function demoFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   try {
     const request = new Request(input, init)
-    const invoke = () => getResponse(handlers, request)
-    const response = request.method !== 'GET' && navigator.locks
+    const migrationNeeded = !localStorage.getItem(orderNumberMigrationKey)
+    const invoke = () => {
+      if (!localStorage.getItem(orderNumberMigrationKey)) migrateOrderNumbers()
+      return getResponse(handlers, request)
+    }
+    const response = (request.method !== 'GET' || migrationNeeded) && navigator.locks
       ? await navigator.locks.request('ispra-vim-demo-write', invoke) : await invoke()
     return response ?? HttpResponse.json({ detail: 'Это действие недоступно в демо.' }, { status: 404 })
   } catch (issue) {

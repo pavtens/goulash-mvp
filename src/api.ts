@@ -139,6 +139,7 @@ export type Resolution = {
     deliveryCanSwitchToBonus?: boolean
     summary: string[]
     review?: ReviewScope
+    reviewGroups?: ReviewGroup[]
     deliveryRequest?: { lines: Resolution['lines']; points: number; canSwitchToBonus: boolean; remaining?: ReviewScope }
   }
   redeliveryStatus?: RedeliveryStatus
@@ -166,6 +167,7 @@ export type Resolution = {
   refundReceived?: boolean
   pilotGroup?: PilotGroup
 }
+export type ReviewGroup = { reasons: Reason[]; lines: Resolution['lines']; permitted: NonNullable<Resolution['permitted']> }
 export type ReviewScope = {
   reasons: Reason[]
   lines: Resolution['lines']
@@ -216,7 +218,7 @@ export function canRequestReviewPhoto(resolution: Resolution) {
     !requiredPhotoInstruction(resolution.reasons ?? []) &&
     !resolution.reviewPreferences?.photoAttached && !resolution.reviewPhotoReceived
 }
-export type OrderView = { order: Order; orderContext?: string; ratings?: Ratings; resolution?: Resolution; settings?: RestaurantSettings; delayedOrderCompensation?: number; participating?: boolean; loyalty?: boolean; smsReady?: boolean; pointId?: PointId; synthetic?: boolean; restaurantContactPhone?: string; pilotOrder?: { run: string; id: string; group: PilotGroup; at: string } }
+export type OrderView = { order: Order; orderContext?: string; demoRevision?: string; ratings?: Ratings; resolution?: Resolution; settings?: RestaurantSettings; delayedOrderCompensation?: number; participating?: boolean; loyalty?: boolean; smsReady?: boolean; pointId?: PointId; synthetic?: boolean; restaurantContactPhone?: string; pilotOrder?: { run: string; id: string; group: PilotGroup; at: string } }
 export type PilotObservation = {
   pointId: PointId
   pilotGroup: PilotGroup
@@ -265,6 +267,7 @@ async function request<T>(path: string, method = 'GET', body?: unknown, key?: st
 
 export const api = {
   order: () => request<OrderView>('order'),
+  restartDemoOrder: (orderContext?: string) => request<OrderView>('order/restart', 'PUT', { orderContext }),
   rate: (ratings: Ratings, key: string, orderContext?: string) => request<Ratings>('rating', 'PUT', { ...ratings, orderContext }, key),
   options: (report: Report) => request<Option[]>('options', 'POST', report),
   resolve: (report: Report, optionId: Option['id'], key: string, selections?: CompensationSelections, confirmationKey?: string, waitForDelivery = false) =>

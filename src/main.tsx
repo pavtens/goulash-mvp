@@ -88,8 +88,8 @@ function PhotoPicker({ onChange, disabled, multiple = false, required = false }:
   </label>
 }
 
-function App({ resetDemo, restoreDemo, updateDemoReview, updateDemoRedelivery }: {
-  resetDemo?: () => void
+function App({ demoMode, restoreDemo, updateDemoReview, updateDemoRedelivery }: {
+  demoMode?: boolean
   restoreDemo?: (view: OrderView, expected: OrderView) => boolean
   updateDemoReview?: (status: ReviewStatus | 'delivery', detail?: string) => OrderView
   updateDemoRedelivery?: (status: RedeliveryStatus) => OrderView
@@ -386,9 +386,28 @@ function App({ resetDemo, restoreDemo, updateDemoReview, updateDemoRedelivery }:
     }, 'Не удалось загрузить заказ. Попробуйте ещё раз.')
   }
 
+  function openOrder(latest: OrderView) {
+    setView(latest)
+    setRatings(latest.ratings ?? { items: {} })
+    setSelected([]); setQuantities({}); setWholeOrder(false); setComment(''); setReasonComments({}); setPhotos([])
+    setOptions([]); setSelections({}); setWaitForDelivery(false); setOptionId(undefined); setDemoHistory([]); setEditRatings(false)
+    setRevisionComment(''); setRevisionItems([]); setRevisionPhotos([]); setPhotoError('')
+    setSimulateDelay(false)
+    reportKey.current = ''; ratingAttempt.current = undefined
+    navigate(latest.resolution ? 'result' : 'order')
+  }
+
+  function restartOrder() {
+    if (!view) return
+    void run(async () => {
+      ++syncSequence.current
+      openOrder(await api.restartDemoOrder(view.orderContext))
+    }, 'Не удалось начать новый заказ. Попробуйте ещё раз.')
+  }
+
   useEffect(load, [])
   useEffect(() => {
-    if (!resetDemo) return
+    if (!demoMode) return
     async function refresh(event: StorageEvent) {
       const orderKey = demoStorageKeys.order
       if (!event.key || event.key === orderKey + ':archive' || event.key === demoStorageKeys.sampleEdits ||
@@ -401,12 +420,7 @@ function App({ resetDemo, restoreDemo, updateDemoReview, updateDemoRedelivery }:
         const orderChanged = Boolean(previous && latest.orderContext !== previous.orderContext)
         setView(latest)
         if (orderChanged || event.key === demoStorageKeys.reset || (!latest.resolution && previous?.resolution)) {
-          setRatings(latest.ratings ?? { items: {} })
-          setSelected([]); setQuantities({}); setWholeOrder(false); setComment(''); setReasonComments({}); setPhotos([])
-          setOptions([]); setSelections({}); setWaitForDelivery(false); setOptionId(undefined); setDemoHistory([]); setEditRatings(false)
-          reportKey.current = ''; ratingAttempt.current = undefined
-          setStep(latest.resolution ? 'result' : 'order')
-          setError('')
+          openOrder(latest)
           return
         }
         if (latest.resolution) { setStep('result'); return }
@@ -440,7 +454,7 @@ function App({ resetDemo, restoreDemo, updateDemoReview, updateDemoRedelivery }:
     }
     window.addEventListener('storage', refresh)
     return () => window.removeEventListener('storage', refresh)
-  }, [resetDemo, step, selected])
+  }, [demoMode, step, selected])
   useEffect(() => { heading.current?.focus() }, [step, result?.reviewOutcome, redeliveryStatus, appMode])
 
   async function saveRating() {
@@ -551,8 +565,8 @@ function App({ resetDemo, restoreDemo, updateDemoReview, updateDemoRedelivery }:
   const restaurantName = order?.restaurant ?? 'Ролл и Вок'
   const brandMark = <span className="brand-mark" aria-hidden="true">Р<span>✳</span>В</span>
 
-  return <main className={resetDemo ? 'guest-demo-page' : appMode ? 'shell shell-app' : 'shell'} style={{ '--accent': settings.accent, '--accent-dark': settings.accent } as CSSProperties}>
-    <div className={[resetDemo && 'shell', appMode && resetDemo && 'shell-app', appMode && 'app-surface'].filter(Boolean).join(' ') || undefined}>
+  return <main className={demoMode ? 'guest-demo-page' : appMode ? 'shell shell-app' : 'shell'} style={{ '--accent': settings.accent, '--accent-dark': settings.accent } as CSSProperties}>
+    <div className={[demoMode && 'shell', appMode && demoMode && 'shell-app', appMode && 'app-surface'].filter(Boolean).join(' ') || undefined}>
       {appMode ? <header className="app-bar">
         {brandMark}
         <div className="app-bar-text">
@@ -698,7 +712,8 @@ function App({ resetDemo, restoreDemo, updateDemoReview, updateDemoRedelivery }:
 
       {!expired && step === 'options' && <>
         {groups ? <>
-          <p>Выберите решение для каждой позиции. Затем подтвердите всё сразу.</p>
+          {(selectedGroups.filter(group => group.options.length > 1 && !commonReview.includes(group)).length +
+            (commonReview.length ? 1 : 0)) > 1 && <p>Выберите решение для каждой позиции. Затем подтвердите всё сразу.</p>}
           {hasMixedMoneyOptions && <aside className="next-note">
             <p>За один заказ можно получить либо баллы, либо деньги. Довоз можно выбрать отдельно.</p>
             {selectedMoneyTypes.size > 0 && <button className="secondary" type="button" disabled={pending || Boolean(reportKey.current)}
@@ -735,8 +750,7 @@ function App({ resetDemo, restoreDemo, updateDemoReview, updateDemoRedelivery }:
               {deferred && <small className="deferred-delivery-note">Дождитесь нашего решения</small>}
             </fieldset>
           })}
-          {commonReview.length > 0 && <fieldset className="choices compensation-group" disabled={pending || Boolean(reportKey.current)}>
-            <legend>Как вам ответить по этим позициям?</legend>
+          {commonReview.length > 0 && <fieldset className="choices compensation-group" aria-label="Способ ответа" disabled={pending || Boolean(reportKey.current)}>
             <ul className="review-position-list">{commonReview.map(group => <li key={group.reason}>
               <strong>{group.items}</strong>
               <small>{(group.reasons ?? [group.reason]).map(reasonLabel).join(', ')}</small>
@@ -880,7 +894,7 @@ function App({ resetDemo, restoreDemo, updateDemoReview, updateDemoRedelivery }:
       {!expired && !order && error && <button className="primary" onClick={load}>Повторить загрузку</button>}
     </section>
     </div>
-    {resetDemo && <footer className="console-tester guest-tester" aria-label="Инструменты тестировщика">
+    {demoMode && <footer className="console-tester guest-tester" aria-label="Инструменты тестировщика">
       <button className="console-tester-toggle" type="button" aria-expanded={testerOpen} aria-controls="guest-tester"
         onClick={() => setTesterOpen(open => !open)}>Инструменты тестировщика <span aria-hidden="true">{testerOpen ? '−' : '+'}</span></button>
       {testerOpen && <div className="console-tester-content" id="guest-tester">
@@ -930,7 +944,7 @@ function App({ resetDemo, restoreDemo, updateDemoReview, updateDemoRedelivery }:
         )}
         <div className="console-actions console-tester-resets">
           <button className="console-secondary console-full-reset" type="button" disabled={pending}
-            onClick={() => { resetDemo(); location.reload() }}>Начать демо заново</button>
+            onClick={restartOrder}>Начать демо заново</button>
         </div>
       </div>}
     </footer>}
@@ -945,10 +959,10 @@ async function start() {
       root.render(restaurantMode ? <RestaurantApp /> : <App />)
       return
     }
-    const { demoFetch, resetDemo, restoreDemo, updateDemoReview, updateDemoRedelivery } = await import('./mocks')
+    const { demoFetch, restoreDemo, updateDemoReview, updateDemoRedelivery } = await import('./mocks')
     setDemoTransport(demoFetch)
     root.render(restaurantMode ? <RestaurantApp /> :
-      <App resetDemo={resetDemo} restoreDemo={restoreDemo} updateDemoReview={updateDemoReview} updateDemoRedelivery={updateDemoRedelivery} />)
+      <App demoMode restoreDemo={restoreDemo} updateDemoReview={updateDemoReview} updateDemoRedelivery={updateDemoRedelivery} />)
   } catch {
     root.render(<main className="shell"><p role="alert">Не удалось запустить демо. Обновите страницу через локальный сервер.</p></main>)
   }
