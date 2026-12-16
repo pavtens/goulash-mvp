@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ChangeEvent, type CSSProperties } from 'react'
 import { createRoot } from 'react-dom/client'
-import { api, ApiError, canRequestClarificationPhoto, canRequestReviewPhoto, complaintCommentRequired, incompatible, isRevisionRequest, reasonLabel, reasons, redeliveryItems, redeliveryStatuses, setDemoTransport, type Option, type OrderView, type Ratings, type Reason, type RedeliveryStatus, type Report, type Resolution, type ReviewStatus } from './api'
+import { api, ApiError, canRequestClarificationPhoto, canRequestReviewPhoto, commentReasons, incompatible, isCommentReason, missingComplaintComment, isItemEligible, isMonetaryChoice, isGroupReview, isRevisionRequest, orderCompensationRoom, reasonLabel, reasons, redeliveryItems, redeliveryStatuses, reviewRefundAmount, setDemoTransport, type CompensationSelections, type Option, type OrderView, type Ratings, type Reason, type RedeliveryStatus, type Report, type Resolution, type ReviewStatus } from './api'
 import { demoStorageKeys, guestWaitText, initialSettings, restaurantPhotoInstruction } from './restaurant-settings'
 import { RestaurantApp } from './restaurant'
 import './styles.css'
@@ -12,14 +12,19 @@ const price = (amount: number) => new Intl.NumberFormat('ru-RU').format(amount) 
 type DemoStep = {
   step: Step
   view: OrderView
+  after: OrderView
+  simulateDelay: boolean
   ratings: Ratings
   selected: Reason[]
   quantities: Record<string, number>
   wholeOrder: boolean
   comment: string
+  reasonComments: NonNullable<Report['reasonComments']>
   photos: Report['photos']
   options: Option[]
   optionId?: Option['id']
+  selections: CompensationSelections
+  waitForDelivery: boolean
   editRatings: boolean
 }
 
@@ -85,7 +90,7 @@ function PhotoPicker({ onChange, disabled, multiple = false, required = false }:
 
 function App({ resetDemo, restoreDemo, updateDemoReview, updateDemoRedelivery }: {
   resetDemo?: () => void
-  restoreDemo?: (view: OrderView) => void
+  restoreDemo?: (view: OrderView, expected: OrderView) => boolean
   updateDemoReview?: (status: ReviewStatus | 'delivery', detail?: string) => OrderView
   updateDemoRedelivery?: (status: RedeliveryStatus) => OrderView
 }) {
@@ -97,20 +102,28 @@ function App({ resetDemo, restoreDemo, updateDemoReview, updateDemoRedelivery }:
   const [quantities, setQuantities] = useState<Record<string, number>>({})
   const [wholeOrder, setWholeOrder] = useState(false)
   const [comment, setComment] = useState('')
+  const [reasonComments, setReasonComments] = useState<NonNullable<Report['reasonComments']>>({})
   const [photos, setPhotos] = useState<Report['photos']>([])
   const [revisionPhotos, setRevisionPhotos] = useState<Report['photos']>([])
   const [revisionComment, setRevisionComment] = useState('')
   const [revisionItems, setRevisionItems] = useState<string[]>([])
   const [photoError, setPhotoError] = useState('')
   const [options, setOptions] = useState<Option[]>([])
+  const [waitForDelivery, setWaitForDelivery] = useState(false)
+  const [selections, setSelections] = useState<CompensationSelections>({})
   const [optionId, setOptionId] = useState<Option['id']>()
   const [pending, setPending] = useState(true)
   const [expired, setExpired] = useState(false)
   const [error, setError] = useState('')
   const [mapPreview, setMapPreview] = useState(false)
   const [demoHistory, setDemoHistory] = useState<DemoStep[]>([])
+  const [testerOpen, setTesterOpen] = useState(false)
+  const [simulateDelay, setSimulateDelay] = useState(false)
   const [editRatings, setEditRatings] = useState(false)
   const active = useRef(false)
+  const syncSequence = useRef(0)
+  const orderState = useRef(view)
+  orderState.current = view
   const reportKey = useRef('')
   const ratingAttempt = useRef<{ payload: string; key: string } | undefined>(undefined)
   const heading = useRef<HTMLHeadingElement>(null)
@@ -124,14 +137,39 @@ function App({ resetDemo, restoreDemo, updateDemoReview, updateDemoRedelivery }:
   const bonusEnabled = view?.loyalty !== false
   const currentResult = view?.resolution
   const result = currentResult
-  const redeliveryStatus = result?.option.id === 'delivery' ? result.redeliveryStatus ?? 'created' : undefined
+  const redeliveryStatus = result?.redeliveryStatus ?? (result?.option.id === 'delivery' ? 'created' : undefined)
   const redelivery = redeliveryStatus ? redeliveryStatuses[redeliveryStatus] : undefined
   const reviewStatus = result?.reviewOutcome?.status
+  const replacementPoints = result && order
+    ? Math.min(redeliveryStatus === 'waiting' ? 200 : result.redeliveryMealPoints ?? 200, orderCompensationRoom(result, order, settings).bonus)
+    : 0
   const onlyOption = options.length === 1 ? options[0] : undefined
   const effectiveOptionId = onlyOption?.id ?? optionId
+  const groups = onlyOption?.groups
+  const selectedGroups = groups?.map(group => ({
+    ...group,
+    choice: selections[group.reason] ?? (group.options.length === 1 ? group.options[0].id : undefined),
+  })) ?? []
+  const selectedMoneyTypes = new Set(selectedGroups.map(group => group.choice).filter(isMonetaryChoice))
+  const readyToConfirm = groups ? selectedGroups.every(group => group.choice) && selectedMoneyTypes.size <= 1 : Boolean(effectiveOptionId)
+  const hasMixedMoneyOptions = selectedGroups.some(group => group.options.some(option => option.id === 'bonus') &&
+    selectedGroups.some(other => other !== group && other.options.some(option => option.id === 'refund')))
+  const automaticReviews = selectedGroups.filter(group => group.choice === 'review-offers' && group.options.length === 1)
+  const automaticDelivery = selectedGroups.filter(group => group.options.some(option => option.id === 'delivery'))
+  const reviewGroups = selectedGroups.filter(group => isGroupReview(group.choice) || group.options.every(option => isGroupReview(option.id)))
+  const pendingDelivery = reviewGroups.filter(group => group.canRequestDelivery && !automaticDelivery.includes(group))
+  const canWaitForDelivery = pendingDelivery.length > 0 && automaticDelivery.length > 0
+  const deliverySelected = automaticDelivery.some(group => group.choice === 'delivery')
+  const waitingForGroupedDelivery = canWaitForDelivery && deliverySelected && waitForDelivery
+  useEffect(() => {
+    if (!canWaitForDelivery || !deliverySelected) setWaitForDelivery(false)
+  }, [canWaitForDelivery, deliverySelected])
+  const pendingDeliveryItems = pendingDelivery.map(group => '«' + group.items + '»').join(', ')
+  const automaticDeliveryItems = automaticDelivery.map(group => '«' + group.items + '»').join(', ')
+  const selectedBonus = selectedGroups.reduce((total, group) => total +
+    (group.choice === 'bonus' ? group.options.find(option => option.id === 'bonus')?.amount ?? 0 : 0), 0)
   const awaitingReview = effectiveOptionId === 'review' || effectiveOptionId === 'review-offers' || effectiveOptionId === 'review-bonus'
-  const lateOnly = selected.length === 1 && selected.includes('late')
-  const [directLateBonus, setDirectLateBonus] = useState(false)
+  const hasPendingGroup = selectedGroups.some(group => group.choice === 'review-offers' || group.choice === 'review' || group.choice === 'review-bonus')
   const callbackPending = result?.option.id === 'review' && !result.reviewOutcome && !result.calledAt &&
     (result.reviewPreferences?.preferred ?? 'callback') === 'callback'
   const showPhotos = selected.some(id => settings.rules[id].photo !== 'none')
@@ -152,20 +190,19 @@ function App({ resetDemo, restoreDemo, updateDemoReview, updateDemoRedelivery }:
     (savedRatings.order === 5 || savedRatings.delivery === 5) &&
     [savedRatings.order, savedRatings.delivery].every(value => value === undefined || value === 5)
   const selectedReasons = reasons.filter(reason => selected.includes(reason.id))
-  const lateReason = reasons.find(reason => reason.id === 'late')!
   const otherReason = reasons.find(reason => reason.id === 'other')!
   const commonReasons = reasons.filter(reason => reason.id !== 'late' && reason.id !== 'other')
-  const lateFirst = ratings.delivery === undefined || ratings.delivery <= 3
-  const displayedReasons = (lateFirst ? [lateReason, ...commonReasons, otherReason] : [...commonReasons, lateReason, otherReason]).filter(reason => settings.rules[reason.id].enabled)
+  const displayedReasons = [...commonReasons, otherReason].filter(reason => settings.rules[reason.id].enabled)
   const photoInstruction = restaurantPhotoInstruction(selected, settings)
-  const otherSelected = selected.includes('other')
+  const requiresComments = selected.some(isCommentReason)
   const inlineReasons = guestEnabled && low && !editRatings && displayedReasons.length > 0
   const backStep: Step | undefined = step === 'reasons' ? 'order'
     : step === 'details' ? (inlineReasons ? 'order' : 'reasons')
-    : step === 'options' && (currentResult || !reportKey.current) ? (lateOnly ? (inlineReasons ? 'order' : 'reasons') : 'details')
+    : step === 'options' && (currentResult || !reportKey.current) ? 'details'
     : step === 'result' ? 'order' : undefined
   const hasRatings = Boolean(ratings.order || ratings.delivery || Object.keys(ratings.items).length)
   const report: Report = {
+    orderContext: view?.orderContext,
     reasons: selected,
     lines: selectedReasons.flatMap(reason => {
       if (reason.id === 'late' || (reason.id === 'wrong' && wholeOrder)) return []
@@ -175,7 +212,9 @@ function App({ resetDemo, restoreDemo, updateDemoReview, updateDemoRedelivery }:
       })
     }),
     wholeOrder: selected.includes('wrong') && wholeOrder,
-    comment: comment.trim(),
+    comment: requiresComments ? '' : comment.trim(),
+    reasonComments: Object.fromEntries(commentReasons.filter(id => selected.includes(id))
+      .map(id => [id, reasonComments[id]?.trim() ?? ''])),
     photos: showPhotos ? photos : [],
     needsReview: false,
   }
@@ -184,7 +223,7 @@ function App({ resetDemo, restoreDemo, updateDemoReview, updateDemoRedelivery }:
     setSelected(previous => previous.filter(reason => reason !== id))
     setQuantities(previous => Object.fromEntries(Object.entries(previous).filter(([key]) => !key.startsWith(id + ':'))))
     if (id === 'wrong') setWholeOrder(false)
-    if (id === 'other') setComment('')
+    if (isCommentReason(id)) setReasonComments(previous => ({ ...previous, [id]: undefined }))
     setError('')
   }
 
@@ -199,6 +238,7 @@ function App({ resetDemo, restoreDemo, updateDemoReview, updateDemoRedelivery }:
     if (checked) {
       setSelected(previous => previous.filter(id => id === 'wrong' || id === 'other' || id === 'late'))
       setQuantities({})
+      setReasonComments(previous => ({ other: previous.other }))
     }
   }
 
@@ -208,39 +248,42 @@ function App({ resetDemo, restoreDemo, updateDemoReview, updateDemoRedelivery }:
     )
     if (!selected.length) { setError('Вернитесь назад и выберите причину обращения.'); return }
     if (missing) { setError('Выберите позицию для причины «' + missing.label + '» или уберите эту причину.'); return }
-    const commentInstruction = complaintCommentRequired(selected)
-    if (commentInstruction && !report.comment) {
-      setError(commentInstruction)
-      document.getElementById('complaint-details-comment')?.focus()
+    const missingComment = missingComplaintComment(report)
+    if (missingComment) {
+      setError(missingComment.message)
+      document.getElementById('comment-' + missingComment.reason)?.focus()
       return
     }
     if (photoInstruction && !photos.length) { setError(photoInstruction); return }
     void run(async () => {
-      setOptions(await api.options(report))
+      const sequence = syncSequence.current
+      const next = await api.options(report)
+      if (sequence !== syncSequence.current) return
+      setOptions(next)
+      setSelections({}); setWaitForDelivery(false)
       setOptionId(undefined)
       navigate('options')
-    }, 'Не удалось загрузить решения. Проверьте подключение к интернету и снова нажмите «Посмотреть варианты».')
+    }, 'Не удалось загрузить решения. Проверьте подключение к интернету и нажмите «Продолжить».')
   }
 
-  function rememberDemoStep() {
+  function rememberDemoStep(after: OrderView) {
     if (!restoreDemo || !view) return
     setDemoHistory(previous => [...previous, {
-      step, view, ratings, selected, quantities, wholeOrder, comment, photos, options, optionId, editRatings,
+      step, view, after, simulateDelay, ratings, selected, quantities, wholeOrder, comment, reasonComments, photos, options, optionId, selections, waitForDelivery, editRatings,
     }])
   }
 
-  function navigate(next: Step, record = true) {
-    if (record && next !== step) rememberDemoStep()
+  function navigate(next: Step) {
     setError('')
     setStep(next)
   }
 
   function showCurrentResult() {
-    navigate('result', false)
+    navigate('result')
   }
 
   function goBack() {
-    if (backStep) navigate(backStep, false)
+    if (backStep) navigate(backStep)
   }
 
   function changeRating(next: Ratings) {
@@ -251,41 +294,45 @@ function App({ resetDemo, restoreDemo, updateDemoReview, updateDemoRedelivery }:
 
   function demoBack() {
     const previous = demoHistory.at(-1)
-    if (step === 'order' && low && !editRatings && !currentResult) {
-      setEditRatings(true)
-      setError('')
-      return
-    }
-    if (!previous || !restoreDemo) return
+    if (!previous || !restoreDemo || previous.view.orderContext !== view?.orderContext) return
     const restored = { ...previous.view, settings: view?.settings, participating: view?.participating, loyalty: view?.loyalty,
       order: { ...previous.view.order, restaurant: view?.order.restaurant ?? previous.view.order.restaurant } }
     const rulesChanged = JSON.stringify(previous.view.settings) !== JSON.stringify(restored.settings)
-    restoreDemo(restored)
+    if (!restoreDemo(restored, previous.after)) {
+      setError('Заказ обновлён в другой вкладке. Здесь можно отменить только действия в текущей вкладке.')
+      return
+    }
+    setSimulateDelay(previous.simulateDelay)
     setView(restored)
     setRatings(previous.ratings)
     setSelected(previous.selected.filter(id => restored.settings?.rules[id].enabled !== false))
     setQuantities(previous.quantities)
     setWholeOrder(previous.wholeOrder)
     setComment(previous.comment)
+    setReasonComments(previous.reasonComments)
     setPhotos(previous.photos)
     setOptions(rulesChanged ? [] : previous.options)
+    setSelections(rulesChanged ? {} : previous.selections)
+    setWaitForDelivery(!rulesChanged && previous.waitForDelivery)
     setOptionId(rulesChanged ? undefined : previous.optionId)
     setEditRatings(previous.editRatings)
     setDemoHistory(history => history.slice(0, -1))
     reportKey.current = ''
     ratingAttempt.current = undefined
     setPhotoError('')
-    navigate(rulesChanged && previous.step === 'options' ? 'details' : previous.step, false)
+    navigate(rulesChanged && previous.step === 'options' ? 'details' : previous.step)
   }
 
   function updateDemoResult(update: () => OrderView) {
     if (!currentResult) return
-    rememberDemoStep()
-    setView(update())
+    const updated = update()
+    rememberDemoStep(updated)
+    setView(updated)
   }
 
   function applyStatusUpdate(resolution: Resolution) {
-    rememberDemoStep()
+    if (orderState.current?.orderContext !== view?.orderContext) return
+    if (view) rememberDemoStep({ ...view, resolution })
     setView(previous => previous && { ...previous, resolution })
   }
 
@@ -297,7 +344,7 @@ function App({ resetDemo, restoreDemo, updateDemoReview, updateDemoRedelivery }:
       setError('Выберите фото JPEG, PNG или WebP до 2 МБ.')
       return
     }
-    void run(async () => applyStatusUpdate(await api.uploadReviewPhoto(await photoData(file))),
+    void run(async () => applyStatusUpdate(await api.uploadReviewPhoto(await photoData(file), view?.orderContext)),
       'Не удалось отправить фото. Выберите его ещё раз.')
   }
 
@@ -318,7 +365,7 @@ function App({ resetDemo, restoreDemo, updateDemoReview, updateDemoRedelivery }:
       await action()
     } catch (issue) {
       if (issue instanceof ApiError && issue.status === 410) setExpired(true)
-      else setError(issue instanceof ApiError && [400, 507].includes(issue.status) && issue.detail ? issue.detail : failure)
+      else setError(issue instanceof ApiError && [400, 409, 507].includes(issue.status) && issue.detail ? issue.detail : failure)
     } finally {
       active.current = false
       setPending(false)
@@ -330,96 +377,90 @@ function App({ resetDemo, restoreDemo, updateDemoReview, updateDemoRedelivery }:
       const loaded = await api.order()
       setView(loaded)
       setRatings(loaded.ratings ?? { items: {} })
-      navigate(loaded.resolution ? 'result' : 'order', false)
+      navigate(loaded.resolution ? 'result' : 'order')
     }, 'Не удалось загрузить заказ. Попробуйте ещё раз.')
   }
 
   useEffect(load, [])
   useEffect(() => {
-    let active = true
-    setDirectLateBonus(false)
-    if (lateOnly && guestEnabled && !currentResult && (step === 'reasons' || step === 'order')) {
-      void api.options({ reasons: ['late'], lines: [], wholeOrder: false, comment: '', photos: [], needsReview: false })
-        .then(options => { if (active) setDirectLateBonus(options.length === 1 && options[0].id === 'bonus') })
-        .catch(() => undefined)
-    }
-    return () => { active = false }
-  }, [lateOnly, guestEnabled, currentResult, settings, step])
-  useEffect(() => {
     if (!resetDemo) return
     async function refresh(event: StorageEvent) {
-      if (event.key === demoStorageKeys.sampleEdits || (!event.key?.startsWith(demoStorageKeys.order) && event.key !== demoStorageKeys.restaurant)) return
+      const orderKey = demoStorageKeys.order
+      if (!event.key || event.key === orderKey + ':archive' || event.key === demoStorageKeys.sampleEdits ||
+          (!event.key.startsWith(orderKey) && event.key !== demoStorageKeys.restaurant)) return
+      const sequence = ++syncSequence.current
       try {
         const latest = await api.order()
-        const orderChanged = latest.order.number !== view?.order.number
+        if (sequence !== syncSequence.current) return
+        const previous = orderState.current
+        const orderChanged = Boolean(previous && latest.orderContext !== previous.orderContext)
         setView(latest)
-        if (orderChanged || event.key === demoStorageKeys.reset || (event.newValue === null && currentResult)) {
+        if (orderChanged || event.key === demoStorageKeys.reset || (!latest.resolution && previous?.resolution)) {
           setRatings(latest.ratings ?? { items: {} })
-          setSelected([]); setQuantities({}); setWholeOrder(false); setComment(''); setPhotos([])
-          setOptions([]); setOptionId(undefined); setDemoHistory([]); setEditRatings(false)
+          setSelected([]); setQuantities({}); setWholeOrder(false); setComment(''); setReasonComments({}); setPhotos([])
+          setOptions([]); setSelections({}); setWaitForDelivery(false); setOptionId(undefined); setDemoHistory([]); setEditRatings(false)
           reportKey.current = ''; ratingAttempt.current = undefined
           setStep(latest.resolution ? 'result' : 'order')
+          if (orderChanged) setError('Тестовый заказ сменился. Сейчас открыт заказ № ' + latest.order.number + '.')
           return
         }
         if (latest.resolution) { setStep('result'); return }
-        if (event.key === demoStorageKeys.restaurant) {
-          setSelected(previous => previous.filter(id => latest.settings?.rules[id].enabled !== false))
-          setRatings(previous => ({
-            order: latest.settings?.orderRating === false ? undefined : previous.order,
-            delivery: latest.settings?.deliveryRating === false ? undefined : previous.delivery,
-            items: latest.settings?.itemRating === false ? {} : previous.items,
-          }))
-          setOptions([])
-          setOptionId(undefined)
-          if (step === 'options') { setStep('details'); setError('Ресторан обновил правила. Проверьте детали и запросите варианты снова.') }
+        const rulesChanged = JSON.stringify(previous?.settings) !== JSON.stringify(latest.settings)
+        const conditionsChanged = rulesChanged || latest.participating !== previous?.participating ||
+          latest.loyalty !== previous?.loyalty || latest.smsReady !== previous?.smsReady ||
+          latest.delayedOrderCompensation !== previous?.delayedOrderCompensation
+        if (!conditionsChanged) return
+        const stillAvailable = selected.filter(id => latest.settings?.rules[id].enabled !== false)
+        setSelected(stillAvailable)
+        setQuantities(current => Object.fromEntries(Object.entries(current).filter(([key]) =>
+          stillAvailable.some(id => key.startsWith(id + ':')))))
+        setReasonComments(current => Object.fromEntries(Object.entries(current).filter(([id]) => stillAvailable.includes(id as Reason))))
+        if (!stillAvailable.includes('wrong')) setWholeOrder(false)
+        setRatings(previous => ({
+          order: latest.settings?.orderRating === false ? undefined : previous.order,
+          delivery: latest.settings?.deliveryRating === false ? undefined : previous.delivery,
+          items: latest.settings?.itemRating === false ? {} : previous.items,
+        }))
+        setOptions([]); setSelections({}); setWaitForDelivery(false); setOptionId(undefined)
+        reportKey.current = ''; ratingAttempt.current = undefined
+        if (!latest.participating || (latest.settings?.windowMinutes ?? 240) < 20) {
+          setStep('order')
+        } else if (step === 'options' || (step === 'details' && !stillAvailable.length)) {
+          setStep(stillAvailable.length ? 'details' : 'reasons')
+          setError('Мы обновили правила. Проверьте детали и продолжите.')
         }
       } catch {
-        setError('Не удалось обновить данные заказа. Обновите страницу.')
+        if (sequence === syncSequence.current) setError('Не удалось обновить данные заказа. Обновите страницу.')
       }
     }
     window.addEventListener('storage', refresh)
     return () => window.removeEventListener('storage', refresh)
-  }, [resetDemo, step, view?.order.number, currentResult])
+  }, [resetDemo, step, selected])
   useEffect(() => { heading.current?.focus() }, [step, result?.reviewOutcome, redeliveryStatus, appMode])
 
   async function saveRating() {
     const payload = JSON.stringify(ratings)
     if (ratingAttempt.current?.payload !== payload) ratingAttempt.current = { payload, key: requestKey() }
-    const saved = await api.rate(ratings, ratingAttempt.current.key)
+    const saved = await api.rate(ratings, ratingAttempt.current.key, view?.orderContext)
+    if (orderState.current?.orderContext !== view?.orderContext) return false
+    if (view) rememberDemoStep({ ...view, ratings: saved })
     setView(previous => previous && { ...previous, ratings: saved })
     setEditRatings(false)
+    return true
   }
 
   function submitRating() {
     void run(async () => {
       await saveRating()
-      rememberDemoStep()
     }, 'Оценка не отправилась. Попробуйте ещё раз.')
   }
 
   function continueReport() {
-    if (otherSelected && !comment.trim()) {
-      setError('Опишите, что случилось, или уберите пункт «Другая проблема».')
-      return
-    }
     const shouldSave = low && (!savedRatings || editRatings)
-    if (shouldSave || lateOnly) {
+    if (shouldSave) {
       void run(async () => {
-        if (shouldSave) await saveRating()
-        if (lateOnly) {
-          const eligible = await api.options(report)
-          if (eligible.length !== 1 || eligible[0].id !== 'bonus') {
-            setOptions(eligible)
-            setOptionId(undefined)
-            navigate('options')
-            return
-          }
-          reportKey.current ||= requestKey()
-          const resolution = await api.resolve(report, 'bonus', reportKey.current)
-          setView(previous => previous && { ...previous, resolution })
-        }
-        navigate(lateOnly ? 'result' : 'details')
-      }, lateOnly ? 'Не удалось начислить баллы. Попробуйте ещё раз.' : 'Не удалось продолжить. Проверьте подключение и попробуйте ещё раз.')
+        if (await saveRating()) navigate('details')
+      }, 'Не удалось продолжить. Проверьте подключение и попробуйте ещё раз.')
       return
     }
     navigate('details')
@@ -437,40 +478,50 @@ function App({ resetDemo, restoreDemo, updateDemoReview, updateDemoRedelivery }:
     }
     void run(async () => {
       const added = await Promise.all(files.map(photoData))
+      if (orderState.current?.orderContext !== view?.orderContext) return
       const setAttachments = forRevision ? setRevisionPhotos : setPhotos
       setAttachments(previous => [...previous, ...added])
     }, 'Не удалось прочитать фото. Попробуйте добавить его ещё раз.')
   }
 
+  async function submitResolution(option: Option) {
+    reportKey.current ||= requestKey()
+    const resolution = await api.resolve(report, option.id, reportKey.current, option.groups ? selections : undefined, option.confirmationKey, waitingForGroupedDelivery).catch(issue => {
+      if (issue instanceof ApiError && issue.status === 409) {
+        setOptions([]); setSelections({}); setWaitForDelivery(false); setOptionId(undefined)
+        setStep('details')
+      }
+      if (issue instanceof ApiError && [400, 409, 507].includes(issue.status)) reportKey.current = ''
+      throw issue
+    }).catch(async issue => {
+      if (issue instanceof ApiError && issue.status < 500) throw issue
+      const accepted = await api.order().then(order => order.resolution, () => undefined)
+      if (accepted) return accepted
+      throw issue
+    })
+    if (orderState.current?.orderContext !== report.orderContext) return
+    if (view) rememberDemoStep({ ...view, resolution })
+    setView(previous => previous && { ...previous, resolution })
+    navigate('result')
+  }
+
   function confirm() {
     if (currentResult) { showCurrentResult(); return }
-    if (!effectiveOptionId) return
-    void run(async () => {
-      reportKey.current ||= requestKey()
-      const resolution = await api.resolve(report, effectiveOptionId, reportKey.current).catch(issue => {
-        if (issue instanceof ApiError && [400, 507].includes(issue.status)) reportKey.current = ''
-        throw issue
-      }).catch(async issue => {
-        if (issue instanceof ApiError && issue.status < 500) throw issue
-        const accepted = await api.order().then(order => order.resolution, () => undefined)
-        if (accepted) return accepted
-        throw issue
-      })
-      setView(previous => previous && { ...previous, resolution })
-      navigate('result')
-    }, 'Не удалось подтвердить решение. Повторите попытку.')
+    const option = options.find(option => option.id === effectiveOptionId)
+    if (!option || !readyToConfirm) return
+    void run(() => submitResolution(option), 'Не удалось отправить обращение. Повторите попытку.')
   }
 
   const title = expired ? 'Ссылка больше не действует' : {
     order: !order || currentResult ? 'Ваш заказ' : savedRatings && !editRatings ? (low ? 'Расскажите, что пошло не так' : 'Спасибо за оценку!') : 'Как вам заказ?',
     reasons: 'Что пошло не так?',
     details: 'Уточните детали',
-    options: onlyOption?.id === 'review' ? 'Обращение в ресторан' : onlyOption?.title ?? 'Как вам удобнее?',
-    result: redelivery?.title ?? (isRevisionRequest(reviewStatus) ? 'Уточните детали обращения' : reviewStatus === 'photo-requested' ? 'Нужно фото' : reviewStatus === 'declined' ? 'В компенсации отказано'
+    options: onlyOption?.id === 'review' || onlyOption?.id === 'review-offers' ? 'Обращение на проверку' : groups ? 'Выберите решение' : (onlyOption?.title ?? 'Как вам удобнее?'),
+    result: (result?.option.id === 'review' && (!result.reviewOutcome || result.reviewOutcome.status !== 'approved') ? undefined : redelivery?.title) ?? (isRevisionRequest(reviewStatus) ? 'Уточните детали обращения' : reviewStatus === 'photo-requested' ? 'Нужно фото' : reviewStatus === 'declined' ? 'В компенсации отказано'
       : reviewStatus === 'offers-ready' ? 'Варианты компенсации' : result?.reviewOutcome ? 'Обращение рассмотрено'
       : callbackPending ? result?.waitText ?? result?.option.result ?? 'Перезвоним для уточнения деталей' : result?.option.id === 'review'
       ? 'Обращение на проверке' : result?.option.id === 'feedback' ? 'Обращение закрыто'
-        : result?.option.id === 'refund' ? 'Возврат оформлен' : 'Баллы начислены'),
+        : result?.option.id === 'refund' ? 'Возврат оформлен' : result?.combined ? 'Решения подтверждены' : 'Баллы начислены'),
   }[step]
 
   const reasonPicker = <>
@@ -487,21 +538,16 @@ function App({ resetDemo, restoreDemo, updateDemoReview, updateDemoRedelivery }:
         {reason.label}
       </label>)}
     </fieldset>
-    {otherSelected && <label className="comment">Что ещё случилось?
-      <small>Опишите проблему: ресторану нужно понять, что проверить.</small>
-      <textarea maxLength={500} required disabled={pending} value={comment} onChange={event => { setComment(event.target.value); setError('') }} />
-    </label>}
     <button className="primary" disabled={!selected.length || pending} onClick={continueReport}>
-      {pending ? 'Загружаем…' : lateOnly && directLateBonus
-        ? 'Получить компенсацию ' + settings.latenessPoints + ' баллов' : 'Продолжить'}
+      {pending ? 'Загружаем…' : 'Продолжить'}
     </button>
   </>
 
   const restaurantName = order?.restaurant ?? 'Ролл и Вок'
   const brandMark = <span className="brand-mark" aria-hidden="true">Р<span>✳</span>В</span>
 
-  return <main className={appMode ? 'shell shell-app' : 'shell'} style={{ '--accent': settings.accent, '--accent-dark': settings.accent } as CSSProperties}>
-    <div className={appMode ? 'app-surface' : undefined}>
+  return <main className={resetDemo ? 'guest-demo-page' : appMode ? 'shell shell-app' : 'shell'} style={{ '--accent': settings.accent, '--accent-dark': settings.accent } as CSSProperties}>
+    <div className={[resetDemo && 'shell', appMode && resetDemo && 'shell-app', appMode && 'app-surface'].filter(Boolean).join(' ') || undefined}>
       {appMode ? <header className="app-bar">
         {brandMark}
         <div className="app-bar-text">
@@ -526,8 +572,11 @@ function App({ resetDemo, restoreDemo, updateDemoReview, updateDemoRedelivery }:
       )}
       <h1 id="title" ref={heading} tabIndex={-1}>{title}</h1>
 
-      {expired && <p>Откройте заказ в приложении или на сайте ресторана, чтобы проверить доступные действия.</p>}
+      {expired && <p>Откройте заказ в нашем приложении или на сайте, чтобы проверить доступные действия.</p>}
       {!expired && !order && pending && <p role="status">Загружаем заказ…</p>}
+      {!expired && step === 'order' && (view?.delayedOrderCompensation || simulateDelay) && <p className="next-note">
+        Извините, что задержали заказ. За опоздание уже начислили {view?.delayedOrderCompensation ?? 200} баллов.
+      </p>}
       {!expired && step === 'order' && order && currentResult && <>
         <p>По этому заказу уже есть обращение.</p>
         <button className="primary" onClick={showCurrentResult}>К статусу обращения</button>
@@ -558,7 +607,7 @@ function App({ resetDemo, restoreDemo, updateDemoReview, updateDemoRedelivery }:
           <p>Рады, что вам понравилось! Будем благодарны, если вы поделитесь впечатлением о «{restaurantName}» на картах.</p>
           {order.mapReviewUrl ? <a className="primary maps-link" href={order.mapReviewUrl} target="_blank" rel="noopener noreferrer">Оставить отзыв на картах</a>
             : <button className="primary" onClick={() => setMapPreview(true)}>Оставить отзыв на картах</button>}
-          {mapPreview && <small role="status">В рабочей версии здесь откроется карточка ресторана на картах. У тестового ресторана её пока нет.</small>}
+          {mapPreview && <small role="status">В рабочей версии здесь откроется наша карточка на картах.</small>}
         </div>}
         {inlineReasons ? <section className="inline-reasons" aria-label="Что пошло не так?">
           {!savedRatings && <h2>Расскажите, что пошло не так</h2>}
@@ -578,20 +627,19 @@ function App({ resetDemo, restoreDemo, updateDemoReview, updateDemoRedelivery }:
           : selected.length === 1 && selected.includes('late')
             ? <p>Если хотите, расскажите, как задержка повлияла на ваш заказ.</p>
             : selected.some(id => id !== 'other' && id !== 'late') && <p>Отметьте позиции и количество.</p>}
-        {selectedReasons.filter(reason => reason.id !== 'late' && !(wholeOrder && reason.id === 'other')).map(reason => {
-          const items = order.items.filter(item => reason.kind === 'any' || item.kind === reason.kind)
+        {selectedReasons.filter(reason => reason.id !== 'late').map(reason => {
+          const items = order.items.filter(item => isItemEligible(reason.id, item))
           const available = items.filter(item => !report.lines.some(line => line.itemId === item.id && incompatible(reason.id, line.reason)))
           return <fieldset className="position-group" key={reason.id} disabled={pending} aria-labelledby={'reason-' + reason.id}>
           <div className="reason-heading">
             <h2 id={'reason-' + reason.id}>{reason.label}</h2>
             <button type="button" className="remove-reason" aria-label={'Убрать причину «' + reasonLabel(reason.id) + '»'} onClick={() => removeDetailsReason(reason.id)}>Убрать</button>
           </div>
-          {reason.id === 'other' && <small>Если проблема с конкретным блюдом, отметьте его. Ресторан сможет предложить довоз этой позиции.</small>}
           {reason.id === 'wrong' && <>
             <label className="choice"><input type="checkbox" checked={wholeOrder} onChange={event => setWrongOrder(event.target.checked)} />Перепутали весь заказ</label>
             {selectedReasons.some(entry => entry.id !== 'wrong' && entry.id !== 'other' && entry.id !== 'late') && <small>Если перепутали весь заказ, причины по отдельным позициям будут убраны.</small>}
           </>}
-          {!(reason.id === 'wrong' && wholeOrder) && available.map(item => {
+          {!wholeOrder && available.map(item => {
             const id = reason.id + ':' + item.id
             const quantity = quantities[id] ?? 0
             return <div className="position" key={item.id}>
@@ -606,25 +654,26 @@ function App({ resetDemo, restoreDemo, updateDemoReview, updateDemoRedelivery }:
               }}>{Array.from({ length: item.quantity }, (_, index) => <option key={index} value={index + 1}>{index + 1} шт.</option>)}</select>}
             </div>
           })}
-          {!(reason.id === 'wrong' && wholeOrder) && available.length < items.length && (
+          {!wholeOrder && available.length < items.length && (
             <small>{available.length ? 'Позиции с несовместимой причиной скрыты. Чтобы выбрать такую позицию здесь, снимите её отметку в другой группе.' : 'Все подходящие позиции уже отмечены для несовместимых причин. Снимите отметку в другой группе или уберите эту причину.'}</small>
           )}
+          {isCommentReason(reason.id) && <label className="comment reason-comment">
+            {reason.id === 'quality' ? 'Что не так со вкусом или качеством? · обязательно' : 'Опишите проблему · обязательно'}
+            {reason.id === 'quality' && <small>Укажите блюдо и что вы заметили. Например: «Вок с курицей пересолен».</small>}
+            <textarea id={'comment-' + reason.id} maxLength={500} required value={reasonComments[reason.id] ?? ''}
+              onChange={event => {
+                const value = event.target.value
+                setReasonComments(previous => ({ ...previous, [reason.id]: value }))
+                setError('')
+              }} />
+          </label>}
         </fieldset>
         })}
-        {otherSelected && wholeOrder && <div className="reason-heading other-heading">
-          <h2>Другая проблема</h2>
-          <button className="remove-reason" type="button" disabled={pending} aria-label="Убрать причину «Другая проблема»" onClick={() => removeDetailsReason('other')}>Убрать</button>
-        </div>}
-        {selected.includes('late') && <div className="reason-heading other-heading">
-          <h2>Опоздали</h2>
-          <button className="remove-reason" type="button" disabled={pending} aria-label="Убрать причину «Опоздали»" onClick={() => removeDetailsReason('late')}>Убрать</button>
-        </div>}
-        <label className="comment">{selected.includes('quality') ? 'Что не так со вкусом или качеством? · обязательно' : otherSelected ? 'Описание другой проблемы' : 'Комментарий по желанию'}
-          {selected.includes('quality') ? <small>Укажите блюдо и что вы заметили. Например: «Вок с курицей пересолен».</small> : otherSelected && <small>Ресторану нужно понять, что проверить.</small>}
-          <textarea id="complaint-details-comment" maxLength={500} required={Boolean(complaintCommentRequired(selected))} value={comment} disabled={pending} onChange={event => { setComment(event.target.value); setError('') }} />
-        </label>
+        {!requiresComments && <label className="comment">Комментарий по желанию
+          <textarea maxLength={500} value={comment} disabled={pending} onChange={event => { setComment(event.target.value); setError('') }} />
+        </label>}
         {showPhotos && <div className="attachments">
-          <div>{photoInstruction ? 'Фото обязательно' : 'Фото поможет быстрее разобраться в проблеме'}
+          <div className="photo-instructions">{photoInstruction ? 'Фото обязательно' : 'Фото поможет быстрее разобраться в проблеме'}
             {photoInstruction && <small>{photoInstruction}</small>}
             <small>До трёх фото JPEG, PNG или WebP, до 2 МБ каждое.</small>
           </div>
@@ -638,14 +687,81 @@ function App({ resetDemo, restoreDemo, updateDemoReview, updateDemoRedelivery }:
           {photoError && <p className="error" role="alert">{photoError}</p>}
         </div>}
         <button className="primary" disabled={pending} onClick={currentResult ? showCurrentResult : showOptions}>
-          {currentResult ? 'К статусу обращения' : pending ? 'Загружаем…' : 'Посмотреть варианты'}
+          {currentResult ? 'К статусу обращения' : pending ? 'Загружаем…' : 'Продолжить'}
         </button>
       </>}
 
       {!expired && step === 'options' && <>
-        {selected.includes('late') && !lateOnly && bonusEnabled && settings.rules.late.bonus && settings.latenessPoints > 0 &&
-          <p>За опоздание можно получить ещё {settings.latenessPoints} баллов в пределах лимитов ресторана.</p>}
-        {onlyOption ? <p>{onlyOption.detail}</p> : <>
+        {groups ? <>
+          <p>Выберите решение для каждой позиции. Затем подтвердите всё сразу.</p>
+          {hasMixedMoneyOptions && <aside className="next-note">
+            <p>За один заказ можно получить либо баллы, либо деньги. Довоз можно выбрать отдельно.</p>
+            {selectedMoneyTypes.size > 0 && <button className="secondary" type="button" disabled={pending || Boolean(reportKey.current)}
+              onClick={() => setSelections(previous => Object.fromEntries(Object.entries(previous).filter(([, choice]) => !isMonetaryChoice(choice))))}>
+              Сбросить выбор компенсации
+            </button>}
+          </aside>}
+          {selectedGroups.filter(group => !automaticReviews.includes(group)).map(group => {
+            const deferred = waitingForGroupedDelivery && group.choice === 'delivery'
+            const groupReasons = group.reasons ?? [group.reason]
+            const hasReviewOption = group.options.some(option => isGroupReview(option.id))
+            const includesPositions = report.lines.some(line => groupReasons.includes(line.reason))
+            const deliveryHint = canWaitForDelivery
+              ? 'Для довоза вместе с ' + pendingDeliveryItems + ' выберите «Хочу довоз отмеченных и на рассмотрении» ниже.'
+              : ''
+            return <fieldset className="choices compensation-group" key={group.reason} disabled={pending || Boolean(reportKey.current)}>
+              <legend>{group.items}</legend>
+              <small>{groupReasons.map(reasonLabel).join(', ')}</small>
+              {automaticDelivery.length > 0 && includesPositions && hasReviewOption && !group.canRequestDelivery && (
+                <small className="compensation-warning">Довоз этого блюда сейчас недоступен</small>
+              )}
+              {group.options.length === 1 ? <div className={deferred ? 'next-note awaiting-delivery' : 'next-note'}>
+                {group.options[0].title}. {group.options[0].detail}
+                {!deferred && group.options[0].id === 'delivery' && deliveryHint && <small className="compensation-warning">{deliveryHint}</small>}
+              </div> : group.options.map(option => <label className={deferred && option.id === 'delivery' ? 'choice awaiting-delivery' : 'choice'} key={option.id}>
+                  <input type="radio" name={'resolution-' + group.reason} checked={selections[group.reason] === option.id}
+                    disabled={isMonetaryChoice(option.id) && selectedGroups.some(other => other !== group &&
+                      isMonetaryChoice(other.choice) && other.choice !== option.id)}
+                    onChange={() => setSelections(previous => ({ ...previous, [group.reason]: option.id }))} />
+                  <span><strong>{option.title}</strong><small>{option.detail}</small>
+                    {!deferred && option.id === 'delivery' && deliveryHint && <small className="compensation-warning">{deliveryHint}</small>}
+                  </span>
+                </label>)}
+              {deferred && <small className="deferred-delivery-note">Дождитесь нашего решения</small>}
+            </fieldset>
+          })}
+          {automaticReviews.length > 0 && <aside className="next-note">
+            <strong>На проверке</strong>
+            {automaticReviews.map(group => <fieldset className="choices" aria-label={group.items} key={group.reason}>
+              <strong>{group.items}</strong>
+              <small>{(group.reasons ?? [group.reason]).map(reasonLabel).join(', ')}</small>
+              {automaticDelivery.length > 0 && !group.canRequestDelivery && report.lines.some(line => (group.reasons ?? [group.reason]).includes(line.reason)) &&
+                <small className="compensation-warning">Довоз этого блюда сейчас недоступен</small>}
+            </fieldset>)}
+            <p>{guestWaitText(settings, 'offers')}</p>
+          </aside>}
+          {canWaitForDelivery && <div className="deferred-delivery">
+            <aside className="next-note" role="status">
+              {waitingForGroupedDelivery
+                ? <p>Проверим, сможем ли довезти все позиции вместе.</p>
+                : <p>Довезти без рассмотрения можно только {automaticDeliveryItems}. Чтобы запросить общий довоз вместе с {pendingDeliveryItems}, выберите «Хочу довоз отмеченных и на рассмотрении» и дождитесь нашего решения.</p>}
+              {selectedBonus > 0 && <p>За позиции, для которых вы выбрали баллы, начислим {selectedBonus} баллов сразу.</p>}
+            </aside>
+            <label className="choice">
+              <input type="checkbox" checked={waitingForGroupedDelivery} disabled={pending || Boolean(reportKey.current)}
+                onChange={event => {
+                  const checked = event.target.checked
+                  setWaitForDelivery(checked)
+                  if (checked) setSelections(previous => {
+                    const next = { ...previous }
+                    for (const group of automaticDelivery) next[group.reason] = 'delivery'
+                    return next
+                  })
+                }} />
+              <span><strong>Хочу довоз отмеченных и на рассмотрении</strong></span>
+            </label>
+          </div>}
+        </> : onlyOption ? <p>{onlyOption.detail}</p> : <>
           <p>Выберите подходящее решение.</p>
           <fieldset className="choices" disabled={pending || Boolean(reportKey.current) || Boolean(currentResult)}>
             <legend className="sr-only">Решение</legend>
@@ -655,18 +771,22 @@ function App({ resetDemo, restoreDemo, updateDemoReview, updateDemoRedelivery }:
             </label>)}
           </fieldset>
         </>}
-        <button className="primary" disabled={(!effectiveOptionId && !currentResult) || pending} onClick={confirm}>
+        <button className="primary" disabled={(!readyToConfirm && !currentResult) || pending} onClick={confirm}>
           {currentResult ? 'К статусу обращения' : pending ? 'Подтверждаем…' : error ? 'Повторить подтверждение'
-            : onlyOption?.id === 'review' ? 'Передать в ресторан' : 'Подтвердить'}
+            : awaitingReview || hasPendingGroup || waitingForGroupedDelivery ? 'Отправить обращение' : 'Подтвердить'}
         </button>
-        {awaitingReview && !currentResult && <aside className="next-note">
+        {awaitingReview && !onlyOption && !currentResult && <aside className="next-note">
           <strong>Что дальше</strong>
           <p>{guestWaitText(settings, effectiveOptionId === 'review' ? 'callback' : effectiveOptionId === 'review-offers' ? 'offers' : undefined)}</p>
         </aside>}
       </>}
 
       {!expired && step === 'result' && result && <>
-        {!callbackPending && <p>{redelivery?.message ?? result.reviewOutcome?.message ?? result.waitText ?? result.option.result}</p>}
+        {!!result.requestedDelivery?.length && result.combined?.deliveryRequest && <p>Проверим возможность довоза: {result.requestedDelivery.join(', ')}.</p>}
+        {!!result.combined?.summary.length && <ul className="result-items">{result.combined.summary.map(text => <li key={text}>{text}</li>)}</ul>}
+        {!callbackPending && <p>{result.reviewOutcome?.message ?? result.waitText ??
+          (redeliveryStatus === 'waiting' && !replacementPoints ? 'Продолжаем искать курьера.' : redelivery?.message) ?? result.option.result}</p>}
+        {redelivery && result.option.id === 'review' && <aside className="next-note"><strong>{redelivery.title}</strong><p>{redelivery.message}</p></aside>}
         {redelivery && redeliveryItems(result) && <p>В довозе: {redeliveryItems(result)}</p>}
         {result.originalLatenessBonus && <p>За опоздание исходного заказа начислили {result.latenessPoints ?? 200} баллов.</p>}
         {result.reviewPhotoReceived && !result.reviewOutcome && <p>Фото получили. Продолжаем проверку.</p>}
@@ -675,7 +795,7 @@ function App({ resetDemo, restoreDemo, updateDemoReview, updateDemoRedelivery }:
           <PhotoPicker disabled={pending} onChange={sendRequestedPhoto} />
         </div>}
         {isRevisionRequest(reviewStatus) && <>
-          {result.comment && <p><strong>Ваш первый комментарий:</strong> {result.comment}</p>}
+          {result.comment && <p className="complaint-comment-text"><strong>Ваш комментарий:</strong> {result.comment}</p>}
           {result.clarifications?.map((message, index) => <p key={index}><strong>Ваше уточнение:</strong> {message}</p>)}
           <label className="comment">Что хотите уточнить?
             <textarea maxLength={500} value={revisionComment} disabled={pending} onChange={event => setRevisionComment(event.target.value)} />
@@ -701,34 +821,34 @@ function App({ resetDemo, restoreDemo, updateDemoReview, updateDemoRedelivery }:
           <button className="primary" disabled={pending || (reviewStatus === 'revision-photo-requested' && !revisionPhotos.length) ||
             (!revisionComment.trim() && !revisionPhotos.length && !revisionItems.length)}
             onClick={() => void run(async () => {
-              applyStatusUpdate(await api.submitClarification(revisionComment, revisionPhotos, revisionItems))
+              applyStatusUpdate(await api.submitClarification(revisionComment, revisionPhotos, revisionItems, view?.orderContext))
               setRevisionComment(''); setRevisionPhotos([]); setRevisionItems([]); setPhotoError('')
             }, 'Не удалось отправить уточнение. Попробуйте ещё раз.')}>Отправить уточнение</button>
         </>}
         {reviewStatus === 'offers-ready' && <div className="choices">
           {(result.offeredCompensations ? result.offeredCompensations.includes('bonus') : result.permitted?.bonus !== false) && <button className="primary" disabled={pending} onClick={() =>
-            void run(async () => applyStatusUpdate(await api.chooseReviewOffer('bonus')), 'Не удалось начислить баллы. Попробуйте ещё раз.')
+            void run(async () => applyStatusUpdate(await api.chooseReviewOffer('bonus', view?.orderContext)), 'Не удалось начислить баллы. Попробуйте ещё раз.')
           }>Получить {result.reviewPreferences?.points ?? 200} баллов</button>}
-          {redeliveryItems(result) && (result.offeredCompensations ? result.offeredCompensations.includes('delivery') : result.permitted?.delivery) && <button className="outline" disabled={pending} onClick={() =>
-            void run(async () => applyStatusUpdate(await api.chooseReviewOffer('delivery')), 'Не удалось оформить довоз. Попробуйте ещё раз.')
-          }>{redeliveryItems(result) ? 'Оформить довоз · ' + redeliveryItems(result) : 'Оформить довоз'}</button>}
+          {redeliveryItems(result, true) && (result.offeredCompensations ? result.offeredCompensations.includes('delivery') : result.permitted?.delivery) && <button className="outline" disabled={pending} onClick={() =>
+            void run(async () => applyStatusUpdate(await api.chooseReviewOffer('delivery', view?.orderContext)), 'Не удалось оформить довоз. Попробуйте ещё раз.')
+          }>{'Оформить довоз · ' + redeliveryItems(result, true)}</button>}
           {(result.offeredCompensations ? result.offeredCompensations.includes('refund') : result.permitted?.refund) && <button className="outline" disabled={pending} onClick={() =>
-            void run(async () => applyStatusUpdate(await api.chooseReviewOffer('refund')), 'Не удалось оформить возврат. Попробуйте ещё раз.')
-          }>Вернуть {result.refundAmount} ₽</button>}
+            void run(async () => applyStatusUpdate(await api.chooseReviewOffer('refund', view?.orderContext)), 'Не удалось оформить возврат. Попробуйте ещё раз.')
+          }>Вернуть {reviewRefundAmount(result)} ₽</button>}
           {!result.offeredCompensations && result.permitted?.callback !== false && <button className="outline" disabled={pending} onClick={() =>
-            void run(async () => applyStatusUpdate(await api.chooseReviewOffer('callback')), 'Не удалось заказать звонок. Попробуйте ещё раз.')
+            void run(async () => applyStatusUpdate(await api.chooseReviewOffer('callback', view?.orderContext)), 'Не удалось заказать звонок. Попробуйте ещё раз.')
           }>Перезвоните мне</button>}
         </div>}
-        {result.redeliveryBonus && result.option.id === 'delivery' && <p>За ожидание начислили {result.delayPoints ?? 200} баллов.</p>}
-        {(redeliveryStatus === 'waiting' || redeliveryStatus === 'delayed') && result.permitted?.bonus !== false && (<>
+        {result.redeliveryBonus && !result.refundReceived && redelivery && <p>За ожидание начислили {result.delayPoints ?? 200} баллов.</p>}
+        {replacementPoints > 0 && (redeliveryStatus === 'waiting' || redeliveryStatus === 'delayed') && (result.combined?.deliveryCanSwitchToBonus ?? result.permitted?.bonus) !== false && (<>
             <button className="outline" disabled={pending} onClick={() =>
-              void run(async () => applyStatusUpdate(await api.claimRedeliveryBonus()), 'Не удалось начислить баллы. Попробуйте ещё раз.')
-            }>Получить {redeliveryStatus === 'waiting' ? 200 : result.redeliveryMealPoints ?? 200} баллов вместо довоза</button>
+              void run(async () => applyStatusUpdate(await api.claimRedeliveryBonus(view?.orderContext)), 'Не удалось начислить баллы. Попробуйте ещё раз.')
+            }>Получить {replacementPoints} баллов вместо довоза</button>
             <small>При выборе баллов довоз отменится.</small>
           </>)}
         {(result.lines.length > 0 || result.wholeOrder) && <ul className="result-items">
           {result.wholeOrder && <li>Перепутали весь заказ</li>}
-          {result.lines.map(line => <li key={line.reason + ':' + line.item}><span>{line.item}</span><strong>{line.quantity} шт.</strong></li>)}
+          {result.lines.map(line => <li key={line.reason + ':' + line.item}><span>{line.item}{result.option.id === 'review' && <small className="result-line-reason">{reasonLabel(line.reason)}</small>}</span><strong>{line.quantity} шт.</strong></li>)}
         </ul>}
         {waitingForOffers && <p className="return-note">{notificationText}</p>}
         {!appMode && waitingForUpdate && <p className="return-note">Статус можно проверить по той же ссылке.</p>}
@@ -738,86 +858,60 @@ function App({ resetDemo, restoreDemo, updateDemoReview, updateDemoRedelivery }:
       {!expired && !order && error && <button className="primary" onClick={load}>Повторить загрузку</button>}
     </section>
     </div>
-    <footer className="demo-controls">
-      {resetDemo && <>
-        <p className="demo-label">Демо · тестовый заказ</p>
-        <div className="demo-toolbar" aria-label="Управление демо">
-          <button className="outline" type="button" disabled={pending || (!demoHistory.length && !(step === 'order' && inlineReasons && !currentResult))} onClick={demoBack}>Назад</button>
-          <button className="outline" type="button" disabled={pending} onClick={() => { resetDemo(); location.reload() }}>Начать демо заново</button>
+    {resetDemo && <footer className="console-tester guest-tester" aria-label="Инструменты тестировщика">
+      <button className="console-tester-toggle" type="button" aria-expanded={testerOpen} aria-controls="guest-tester"
+        onClick={() => setTesterOpen(open => !open)}>Инструменты тестировщика <span aria-hidden="true">{testerOpen ? '−' : '+'}</span></button>
+      {testerOpen && <div className="console-tester-content" id="guest-tester">
+        <p className="console-tester-note">Тестовый заказ и настройки общие с кабинетом в этом браузере. «Назад» отменяет последнее действие в этой вкладке.</p>
+        <div className="console-actions" aria-label="Управление демо">
+          <button className="console-secondary" type="button" disabled={pending || !demoHistory.length} onClick={demoBack}>Назад</button>
+          <button className="console-secondary" type="button" onClick={switchPresentation}>
+            {appMode ? 'Переключиться в веб-версию' : 'Переключиться в версию для приложения'}
+          </button>
+          <label className="guest-tester-delay"><input type="checkbox" checked={simulateDelay}
+            onChange={event => { if (view) rememberDemoStep(view); setSimulateDelay(event.target.checked) }} /> Показать начисление баллов за опоздание</label>
+          <a className="console-tester-guest" href="?view=restaurant" target="_blank" rel="noreferrer">Кабинет управления ↗</a>
         </div>
         {step === 'result' && callbackPending && (
-          <div className="demo-status-actions" aria-label="Звонок ресторана">
-            <button className="outline" type="button" disabled={pending} onClick={() => void run(async () => {
+          <div className="demo-status-actions" aria-label="Звонок гостю">
+            <button className="console-secondary" type="button" disabled={pending} onClick={() => void run(async () => {
               const overview = await api.restaurantAction('called', 'Уточнили детали с гостем.', true)
               if (overview.current.resolution) applyStatusUpdate(overview.current.resolution)
-            }, 'Не удалось зафиксировать звонок.')}>Сымитировать звонок ресторана</button>
-            {updateDemoReview && <button className="outline" type="button" onClick={() => updateDemoResult(() => updateDemoReview('revision-requested'))}>Вернуть на доработку</button>}
-            {updateDemoReview && result && canRequestClarificationPhoto(result) && <button className="outline" type="button"
-              onClick={() => updateDemoResult(() => updateDemoReview('revision-photo-requested'))}>Вернуть на доработку с запросом фото</button>}
+            }, 'Не удалось зафиксировать звонок.')}>Сымитировать звонок</button>
+            {updateDemoReview && <button className="console-secondary" type="button" onClick={() => updateDemoResult(() => updateDemoReview('revision-requested'))}>Вернуть на доработку</button>}
+            {updateDemoReview && result && canRequestClarificationPhoto(result) && <button className="console-secondary" type="button"
+              onClick={() => updateDemoResult(() => updateDemoReview('revision-photo-requested'))}>Запросить фото</button>}
           </div>
         )}
         {step === 'result' && result?.option.id === 'review' && !result.reviewOutcome && !callbackPending && updateDemoReview && (
-          <div className="demo-status-actions" aria-label="Проверка рестораном">
+          <div className="demo-status-actions" aria-label="Проверка обращения">
             {(result.reviewPreferences?.preferred === 'offers' || (result.calledAt && result.permitted?.refund)) &&
               (result.permitted?.bonus !== false || result.permitted?.delivery || result.permitted?.refund)
-              ? <button className="primary" onClick={() => updateDemoResult(() => updateDemoReview('offers-ready'))}>Показать варианты компенсации</button>
-              : result.permitted?.bonus !== false && <button className="primary" onClick={() => updateDemoResult(() => updateDemoReview('approved'))}>Рассмотрено · начислены баллы</button>}
-            <button className="outline" onClick={() => updateDemoResult(() => updateDemoReview('revision-requested'))}>Вернуть на доработку</button>
-            {canRequestClarificationPhoto(result) && <button className="outline"
-              onClick={() => updateDemoResult(() => updateDemoReview('revision-photo-requested'))}>Вернуть на доработку с запросом фото</button>}
-            {canRequestReviewPhoto(result) && <button className="outline" onClick={() => updateDemoResult(() => updateDemoReview('photo-requested'))}>Запросить фото</button>}
-            <button className="outline" onClick={() => updateDemoResult(() => updateDemoReview('declined'))}>Показать отказ</button>
+              ? <button className="console-primary" onClick={() => updateDemoResult(() => updateDemoReview('offers-ready'))}>Сымитировать ответ</button>
+              : result.permitted?.bonus !== false && <button className="console-primary" onClick={() => updateDemoResult(() => updateDemoReview('approved'))}>Рассмотрено · начислены баллы</button>}
+            <button className="console-secondary" onClick={() => updateDemoResult(() => updateDemoReview('revision-requested'))}>Вернуть на доработку</button>
+            {(canRequestReviewPhoto(result) || canRequestClarificationPhoto(result)) && <button className="console-secondary"
+              onClick={() => updateDemoResult(() => updateDemoReview(canRequestReviewPhoto(result) ? 'photo-requested' : 'revision-photo-requested'))}>Запросить фото</button>}
+            <button className="console-secondary" onClick={() => updateDemoResult(() => updateDemoReview('declined'))}>Показать отказ</button>
           </div>
         )}
         {step === 'result' && redelivery?.next && updateDemoRedelivery && (
           <div className="demo-status-actions" aria-label="Статус довоза">
-            <button className="primary" disabled={pending} onClick={() => updateDemoResult(() => updateDemoRedelivery(redelivery.next!))}>
+            <button className="console-primary" disabled={pending} onClick={() => updateDemoResult(() => updateDemoRedelivery(redelivery.next!))}>
               {redeliveryStatuses[redelivery.next].title}
             </button>
-            {(redeliveryStatus === 'created' || redeliveryStatus === 'searching') && <button className="outline" disabled={pending}
+            {(redeliveryStatus === 'created' || redeliveryStatus === 'searching') && <button className="console-secondary" disabled={pending}
               onClick={() => updateDemoResult(() => updateDemoRedelivery('waiting'))}>Курьер ещё не назначен</button>}
-            {redeliveryStatus === 'on-way' && <button className="outline" disabled={pending}
+            {redeliveryStatus === 'on-way' && <button className="console-secondary" disabled={pending}
               onClick={() => updateDemoResult(() => updateDemoRedelivery('delayed'))}>Довоз задерживается</button>}
           </div>
         )}
-        <button className="outline demo-switch" type="button" onClick={switchPresentation}>
-          {appMode ? 'Переключиться в веб-версию' : 'Переключиться в версию для приложения'}
-        </button>
-        <a className="secondary" href="?view=restaurant" target="_blank" rel="noreferrer">Кабинет ресторана ↗</a>
-        <details className="demo-rules">
-          <summary>Правила и проверка</summary>
-          <h3>Оценка заказа и доставки</h3>
-          <ul>
-            <li>При оценке до {settings.ratingThreshold} включительно причины открываются сразу. Стрелка гостя возвращает к звёздам и раскрытым причинам, сохраняя выбор.</li>
-            <li>«Опоздали» стоит первым при оценке доставки 1–3 или без оценки доставки. При 4–5 пункт стоит перед «Другая проблема».</li>
-            <li>Отзыв на картах предлагаем после отправки пятёрки за заказ, доставку или оба пункта. Если оценены оба пункта, оба должны получить 5. Низкая оценка блюда открывает список причин.</li>
-          </ul>
-          <h3>Компенсация и довоз</h3>
-          <ul>
-            <li>За опоздание предусмотрено {bonusEnabled && settings.rules.late.bonus ? settings.latenessPoints + ' баллов в пределах лимитов' : 'рассмотрение по правилам точки, баллы отключены'}.</li>
-            <li>Соусы и приборы считаются отдельно, по {settings.pointsPerPair} баллов за каждые начатые две единицы. Коэффициент за блюдо — {settings.bonusMultiplier} баллов за рубль.</li>
-            <li>Довоз начинается с подбора курьера. В панели демо можно назначить курьера, отправить его в путь, показать задержку или завершить доставку.</li>
-            <li>При задержке в пути начисляется {bonusEnabled ? settings.redeliveryDelayPoints : 0} баллов за ожидание. Если баллы доступны, можно отменить довоз в обмен на баллы за позиции.</li>
-          </ul>
-          <h3>Проверка рестораном и фото</h3>
-          <ul>
-            <li>Срок ответа — {settings.replyMinutes} мин. Окно обращения — {settings.windowMinutes} мин. Уведомления об ожидаемом решении — {[
-              smsReady && settings.channels.includes('sms') && 'SMS', settings.channels.includes('push') && 'пуш',
-            ].filter(Boolean).join(', ') || 'выключены'}.</li>
-            {displayedReasons.map(({ id, label }) => {
-              const rule = settings.rules[id]
-              const options = [rule.bonus && bonusEnabled && 'баллы', rule.refund && 'возврат денег', rule.delivery && 'довоз', rule.callback && 'звонок'].filter(Boolean).join(', ')
-              return <li key={id}>{label} — {rule.handling === 'automatic' ? 'автоматически, если позволяют лимиты и тайминги' : 'проверка'}.
-                {' '}Фото {rule.photo === 'required' ? 'обязательно' : rule.photo === 'optional' ? 'по желанию' : 'скрыто'}. {options || 'Ручное рассмотрение'}.</li>
-            })}
-          </ul>
-          <h3>Управление демо</h3>
-          <ul>
-            <li>Кнопка «Назад» в панели тестировщика откатывает шаг и его результат. «Начать демо заново» сбрасывает тестовый заказ.</li>
-          </ul>
-        </details>
-      </>}
-    </footer>
+        <div className="console-actions console-tester-resets">
+          <button className="console-secondary console-full-reset" type="button" disabled={pending}
+            onClick={() => { resetDemo(); location.reload() }}>Начать демо заново</button>
+        </div>
+      </div>}
+    </footer>}
   </main>
 }
 

@@ -1,20 +1,32 @@
-import type { DeliveryTimeline, DeliveryTimingCheck, Item, Order, Report } from './api'
+import type { DeliveryTimeline, DeliveryTimingCheck, Item, Order, Reason, Report } from './api'
 
-const pointsPerPair = 200
-
-export function missingItemsPoints(order: Order, lines: Report['lines'], pairPoints = pointsPerPair, multiplier = 1) {
-  const quantities: Record<NonNullable<Item['compensationGroup']>, number> = { sauce: 0, utensils: 0 }
-  let otherItemsPrice = 0
-
-  for (const line of lines) {
+function compensationAmounts(order: Order, lines: Report['lines'], percentages: Partial<Record<Reason, number>>,
+  perPair: number, multiplier = 1) {
+  const extras = { sauce: 0, utensils: 0 }
+  const amount = lines.reduce((total, line) => {
     const item = order.items.find(entry => entry.id === line.itemId)
-    if (!item) continue
-    if (item.compensationGroup) quantities[item.compensationGroup] += line.quantity
-    else otherItemsPrice += item.price * line.quantity
-  }
+    if (!item) return total
+    if (line.reason === 'missing-extra' && item.compensationGroup) {
+      extras[item.compensationGroup] += line.quantity
+      return total
+    }
+    const percent = percentages[line.reason]
+    const rate = percent === undefined ? multiplier : percent / 100
+    return total + item.price * line.quantity * rate
+  }, 0)
+  return amount + (Math.ceil(extras.sauce / 2) + Math.ceil(extras.utensils / 2)) * perPair
+}
 
-  const pairs = Math.ceil(quantities.sauce / 2) + Math.ceil(quantities.utensils / 2)
-  return Math.round(pairs * pairPoints + otherItemsPrice * multiplier)
+export function missingItemsPoints(order: Order, lines: Report['lines'], multiplier: number,
+  percentages: Partial<Record<Reason, number>>, sauceBonusPerPair: number) {
+  return Math.round(compensationAmounts(order, lines, percentages, sauceBonusPerPair, multiplier))
+}
+
+export function refundForPositions(order: Order, lines: Report['lines'],
+  percentages: Partial<Record<Reason, number>>, sauceRefundPerPair: number) {
+  const amount = compensationAmounts(order, lines, percentages, sauceRefundPerPair)
+  const paidTotal = order.items.reduce((total, item) => total + item.price * item.quantity, 0)
+  return Math.min(paidTotal, Math.round(amount * 100) / 100)
 }
 
 function minutesBetween(start?: string, end?: string, allowNegative = false): number | null {

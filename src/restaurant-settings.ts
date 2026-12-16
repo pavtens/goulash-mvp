@@ -10,6 +10,10 @@ export type ComplaintRule = {
   callback: boolean
   photo: 'none' | 'optional' | 'required'
 }
+export const percentageReasons = ['damaged', 'cold', 'quality'] as const
+export type PercentageReason = typeof percentageReasons[number]
+const percentageDefaults = { cold: 100, quality: 100, damaged: 100 }
+
 export type RestaurantSettings = {
   brand: string
   accent: string
@@ -24,13 +28,18 @@ export type RestaurantSettings = {
   replyMinutes: number
   callbackMinutes: number
   offersMinutes: number
-  pointsPerPair: number
+  sauceBonusPerPair: number
+  sauceRefundPerPair: number
   latenessPoints: number
   redeliveryDelayPoints: number
   reviewPoints: number
   bonusMultiplier: number
   orderLimit: number
   guestLimit: number
+  refundOrderLimit: number
+  refundGuestLimit: number
+  refundPercent: Record<PercentageReason, number>
+  bonusPercent: Record<PercentageReason, number>
   windowMinutes: number
   minColdDelayMinutes: number
   operator: string
@@ -54,13 +63,18 @@ export const initialSettings: RestaurantSettings = {
   replyMinutes: 10,
   callbackMinutes: 10,
   offersMinutes: 10,
-  pointsPerPair: 200,
+  sauceBonusPerPair: 200,
+  sauceRefundPerPair: 200,
   latenessPoints: 200,
   redeliveryDelayPoints: 200,
   reviewPoints: 200,
   bonusMultiplier: 1,
   orderLimit: 2000,
   guestLimit: 5000,
+  refundOrderLimit: 2000,
+  refundGuestLimit: 5000,
+  refundPercent: { ...percentageDefaults },
+  bonusPercent: { ...percentageDefaults },
   windowMinutes: 240,
   minColdDelayMinutes: 0,
   operator: 'Администратор смены',
@@ -68,12 +82,12 @@ export const initialSettings: RestaurantSettings = {
   shiftEnd: '23:00',
   operatorLimit: 1000,
   rules: Object.fromEntries(reasons.map(({ id }) => [id, {
-    enabled: true,
-    handling: id === 'other' ? 'review' : 'automatic',
+    enabled: id !== 'late',
+    handling: id === 'other' || id === 'cold' ? 'review' : 'automatic',
     bonus: true,
-    refund: false,
+    refund: id === 'missing-food' || id === 'missing-extra',
     delivery: ['missing-food', 'missing-extra', 'wrong', 'other'].includes(id),
-    callback: id !== 'late',
+    callback: id === 'quality' || id === 'other',
     photo: ['wrong', 'damaged'].includes(id) ? 'required' : ['quality', 'other'].includes(id) ? 'optional' : 'none',
   }])) as RestaurantSettings['rules'],
 }
@@ -85,6 +99,16 @@ export const demoStorageKeys = {
   sampleEdits: 'roll-and-wok:guest-demo:v2:sample-edits:v2',
 }
 export const demoCompletedPilot = 'baseline'
+export const pilotEnrollmentDays = 30
+export const pilotFollowUpDays = 30
+export const pilotDurationDays = pilotEnrollmentDays + pilotFollowUpDays
+
+export function pilotPhase(startedAt?: string, now = Date.now()) {
+  const started = Date.parse(startedAt ?? '')
+  if (!Number.isFinite(started)) return startedAt === 'legacy' ? 'collecting' : 'completed'
+  const elapsedDays = (now - started) / 86400000
+  return elapsedDays < pilotEnrollmentDays ? 'collecting' : elapsedDays < pilotDurationDays ? 'follow-up' : 'completed'
+}
 export const demoPoints = [
   { id: 'central', label: 'Центр', number: '1048' },
   { id: 'north', label: 'Север', number: '2092' },
@@ -146,9 +170,13 @@ export function readyPilotGroups(state: RestaurantState) {
 
 export function normalizeSettings(settings: RestaurantSettings): RestaurantSettings {
   const rules = Object.fromEntries(reasons.map(({ id }) => [id, { ...initialSettings.rules[id], ...settings.rules?.[id] }])) as RestaurantSettings['rules']
-  rules.late = { ...rules.late, bonus: true, refund: false, delivery: false, callback: false, photo: 'none', handling: 'automatic' }
+  rules.late = { ...rules.late, enabled: false, bonus: true, refund: false, delivery: false, callback: false, photo: 'none', handling: 'automatic' }
   return {
     ...initialSettings, ...settings, rules,
+    sauceBonusPerPair: settings.sauceBonusPerPair ?? initialSettings.sauceBonusPerPair,
+    sauceRefundPerPair: settings.sauceRefundPerPair ?? initialSettings.sauceRefundPerPair,
+    refundPercent: { ...percentageDefaults, ...settings.refundPercent },
+    bonusPercent: { ...percentageDefaults, ...settings.bonusPercent },
     callbackMinutes: settings.callbackMinutes ?? settings.replyMinutes ?? initialSettings.callbackMinutes,
     offersMinutes: settings.offersMinutes ?? settings.replyMinutes ?? initialSettings.offersMinutes,
     windowMinutes: settings.windowMinutes === 1440 && settings.minColdDelayMinutes === undefined ? 240 : settings.windowMinutes,
@@ -172,7 +200,7 @@ export function callRequired(resolution: Resolution) {
 export function guestWaitText(settings: RestaurantSettings, preferred?: NonNullable<Resolution['reviewPreferences']>['preferred']) {
   const minutes = responseMinutes(settings, preferred) + ' мин.'
   if (preferred === 'callback') return 'Перезвоним для уточнения деталей в течение ' + minutes
-  if (preferred === 'offers') return 'Покажем варианты компенсации в статусе заказа в течение ' + minutes
+  if (preferred === 'offers') return 'Вернёмся с компенсацией или попросим уточнить детали в течение ' + minutes
   return 'Проверим обращение и ответим в течение ' + minutes
 }
 
@@ -187,7 +215,7 @@ export function restaurantPhotoInstruction(ids: Reason[], settings: RestaurantSe
 
 export function demoStatus(resolution: Resolution) {
   if (resolution.option.id === 'delivery') return resolution.redeliveryStatus === 'delivered' ? 'Доставлено' : 'Довоз'
-  if (resolution.option.id !== 'review') return 'Решено'
+  if (resolution.option.id !== 'review') return resolution.refundReceived ? 'Возврат оформлен' : 'Решено'
   switch (resolution.reviewOutcome?.status) {
     case 'declined': return 'Отказ'
     case 'approved': return 'Решено'

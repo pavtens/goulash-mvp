@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import type { PilotObservation } from './api'
-import { demoPoints, groupLabels, type PilotGroup } from './restaurant-settings'
+import { demoPoints, groupLabels, pilotFollowUpDays, type PilotGroup } from './restaurant-settings'
 import { demoAverageCheck } from './demo-statistics'
 
 const rubles = new Intl.NumberFormat('ru-RU', { style: 'currency', currency: 'RUB', maximumFractionDigits: 0 })
@@ -14,7 +14,7 @@ function summarize(rows: PilotObservation[], staffHour: number) {
     if (!row.guestId) continue
     for (const order of row.repeatOrders) {
       const daysAfterComplaint = (Date.parse(order.date) - Date.parse(row.date)) / 86400000
-      if (daysAfterComplaint > 0 && daysAfterComplaint <= 30) {
+      if (daysAfterComplaint > 0 && daysAfterComplaint <= pilotFollowUpDays) {
         returningGuests.add(row.guestId)
         ordersById.set(order.id, order)
       }
@@ -62,7 +62,8 @@ export function PilotResults({ observations, live }: { observations: PilotObserv
     <section className="console-panel">
       <h2>Расчёт выгоды ресторана</h2>
       <p>{live ? 'Ручные прогоны последнего запуска. Учитываются проведённые заказы, обращения и выданные компенсации. Повторные заказы, расходы на довоз и время сотрудников в ручных прогонах не моделируются.'
-        : 'Результаты завершённого демопилота · средний чек ' + money(demoAverageCheck) + '. Повторные заказы считаются за 30 дней по всей сети.'}</p>
+        : <>Результаты завершённого 60-дневного пилота · средний чек {money(demoAverageCheck)}.<br />
+          Общие и проблемные заказы считаем в первые 30 дней, повторный заказ отслеживаем в течение 30 дней после обращения гостя.</>}</p>
       <div className="console-preview">
         <strong>Расчётный эффект на объёме пилота · {money(live ? undefined : effect)}</strong>
         <span>{live ? 'Для расчёта эффекта нужны повторные заказы и фактические затраты обеих групп.' : effect === undefined ? 'Для сравнения нужны данные обеих групп.' : money(pilot.net) + ' (итог пилота) − ' + money(controlAtPilotVolume) + ' (контроль на том же объёме) − ' + money(serviceFee) + ' (сервис) = ' + money(effect)}</span>

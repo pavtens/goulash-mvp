@@ -34,7 +34,7 @@ const photoCases: { ordered: string; received?: string; price: number }[] = [
 ]
 
 const caseStates = ['approved', 'approved', 'approved', 'offers', 'courier', 'en-route', 'delivered', 'approved', 'refund', 'declined'] as const
-const historyReasons = reasons.filter(reason => reason.id !== 'wrong' && reason.id !== 'damaged')
+const historyReasons = reasons.filter(reason => reason.id !== 'wrong' && reason.id !== 'damaged' && reason.id !== 'late')
 const demoStartedAt = Date.now()
 
 export function createDemoStatistics(order: Order, now = demoStartedAt, sampleTimersStartedAt = now) {
@@ -42,30 +42,39 @@ export function createDemoStatistics(order: Order, now = demoStartedAt, sampleTi
   const at = (daysAgo: number) => firstDay - daysAgo * 86400000
   const pilot: PilotObservation[] = []
   const activePhotoOrderIndex = casesPerGroup * 2 + 18
+  const stateAt = (index: number) => index === activePhotoOrderIndex || index === 0 || index === 1 ? 'review' : index === 12 ? 'photo'
+    : index < 18 ? caseStates[index % caseStates.length]
+      : index % 17 === 0 ? 'declined' : index % 7 === 0 ? 'delivered' : index % 5 === 0 ? 'refund' : 'approved'
+  const manualStates = new Set(['review', 'offers', 'photo', 'declined'])
+  const manualIndexes = new Set(Array.from({ length: activePhotoOrderIndex + 1 }, (_, index) => index).filter(index => manualStates.has(stateAt(index))))
+  manualIndexes.add(2)
+  const targetManual = Math.round((activePhotoOrderIndex + 1) * 0.21)
+  for (let index = 18; index < activePhotoOrderIndex && manualIndexes.size < targetManual; index++) {
+    if (stateAt(index) === 'approved') manualIndexes.add(index)
+  }
   const archive: OrderView[] = Array.from({ length: activePhotoOrderIndex + 1 }, (_, index) => {
     const activePhotoOrder = index === activePhotoOrderIndex
     const groupIndex = Math.floor(Math.max(0, index - 18) / 2)
     const point = demoPoints[(index % 2) * 2 + groupIndex % 2]
     const pilotGroup = initialGroups[point.id] === 'pilot' ? 'pilot' : 'control'
-    const state = activePhotoOrder || index === 0 || index === 1 ? 'review' : index === 12 ? 'photo'
-      : index < 18 ? caseStates[index % caseStates.length] : index % 17 === 0 ? 'declined' : index % 7 === 0 ? 'delivered' : index % 5 === 0 ? 'refund' : 'approved'
+    const state = stateAt(index)
     const evidenceIndex = index >= 20 && index < 36 ? index - 20 : -1
     const photoCase = photoCases[evidenceIndex]
     const candidate = historyReasons[(index + Math.floor(index / 10)) % historyReasons.length].id
     const reason = activePhotoOrder ? 'other' : index === 1 ? 'missing-food'
       : evidenceIndex >= 0 ? (evidenceIndex < 8 ? 'damaged' : 'wrong')
-      : index === 2 || state === 'photo' || (candidate === 'late' && state !== 'approved') ? 'quality'
+      : index === 2 || state === 'photo' ? 'quality'
       : ['courier', 'en-route', 'delivered'].includes(state) ? 'missing-food' : candidate
     const item: Item = photoCase
       ? { id: 'dish-' + index, name: photoCase.ordered, kind: 'food', quantity: 1, price: photoCase.price }
       : order.items.find(item => reason === 'missing-extra' ? item.kind === 'extra' : item.id ===
-        ((index % 2 || index === 12) ? 'wok' : 'roll'))!
+        ((index % 2 || index === 12 || reason === 'cold') ? 'wok' : 'roll'))!
     const liveExample = index < 18 || activePhotoOrder
-    const complaintDay = 31 + groupIndex % 25
+    const complaintDay = 31 + groupIndex % 30
     const acceptedAt = liveExample ? sampleTimersStartedAt - (activePhotoOrder ? 7 : index % 2 ? 8 : index === 0 ? 17 : 13) * 60000 : at(complaintDay)
     const repeatCount = groupIndex % 10 < (pilotGroup === 'pilot' ? 6 : 4) ? 1 + groupIndex % 3 : 0
     const volume = demoGroupVolume[pilotGroup]
-    const compensation = reason === 'late' || reason === 'missing-extra' ? 200 : 75 + groupIndex % 7 * 36
+    const compensation = reason === 'missing-extra' ? 200 : 75 + groupIndex % 7 * 36
     const redelivery = state === 'delivered' ? 220 : 0
     if (!liveExample) {
       pilot.push({ pointId: point.id, pilotGroup, date: reportDate(new Date(at(complaintDay))), delivered: Math.floor((groupIndex + 1) * volume / casesPerGroup) - Math.floor(groupIndex * volume / casesPerGroup),
@@ -81,11 +90,11 @@ export function createDemoStatistics(order: Order, now = demoStartedAt, sampleTi
           staffMinutes: pilotGroup === 'pilot' ? 2 + index % 6 : 8 + index % 8 },
       })
     }
-    const points = reason === 'late' || reason === 'missing-extra' ? 200 : liveExample ? item.price || 200 : compensation
+    const points = reason === 'missing-extra' ? 200 : liveExample ? item.price || 200 : compensation
     const photos = activePhotoOrder ? [demoEvidence(19)] : photoCase ? [demoEvidence(evidenceIndex)] : index === 2 ? [demoEvidence(16)] : undefined
     const delivery = state === 'courier' || state === 'en-route' || state === 'delivered'
     const refund = state === 'refund'
-    const bonus = reason === 'late' && state === 'approved'
+    const bonus = state === 'approved' && !manualIndexes.has(index)
     const preferred = index === 1 ? 'callback' : 'offers'
     const outcome: Resolution['reviewOutcome'] = state === 'offers' ? { status: 'offers-ready', message: 'Подготовили варианты компенсации.' }
       : state === 'photo' ? { status: 'photo-requested', message: 'Попросили гостя приложить фото.' }
@@ -94,9 +103,9 @@ export function createDemoStatistics(order: Order, now = demoStartedAt, sampleTi
     const resolution: Resolution = {
       number: String(4100 + index),
       option: { id: refund ? 'refund' : bonus ? 'bonus' : delivery ? 'delivery' : 'review',
-        title: refund ? 'Денежный возврат' : bonus ? 'Баллы' : delivery ? 'Довезти блюдо' : preferred === 'callback' ? 'Перезвоните мне' : 'Посмотреть варианты компенсации',
+        title: refund ? 'Денежный возврат' : bonus ? 'Баллы' : delivery ? 'Довезти блюдо' : preferred === 'callback' ? 'Перезвоните мне' : 'Обращение на проверке',
         detail: '', result: 'Обращение принято' },
-      reasons: [reason], lines: reason === 'late' || (reason === 'other' && !activePhotoOrder) ? [] : [{ reason, item: activePhotoOrder ? 'Вок с курицей' : item.name, quantity: 1, receivedItem: photoCase?.received }],
+      reasons: [reason], lines: reason === 'other' && !activePhotoOrder ? [] : [{ reason, item: activePhotoOrder ? 'Вок с курицей' : item.name, quantity: 1, receivedItem: photoCase?.received }],
       comment: activePhotoOrder ? 'В воке с курицей нашёл волос. Прикладываю фото. Подскажите, что можно сделать.'
         : index === 1 ? 'Баллов за блюдо мне недостаточно. Пожалуйста, перезвоните, чтобы обсудить решение.' :
         reason === 'quality' ? item.id === 'wok' ? 'В воке слишком много соуса, вкус очень солёный.' : 'У роллов подгорел рис с одной стороны, чувствуется горечь.' : undefined,
@@ -111,7 +120,7 @@ export function createDemoStatistics(order: Order, now = demoStartedAt, sampleTi
       redeliveryStatus: delivery ? (state === 'courier' ? 'searching' : state === 'en-route' ? 'on-way' : 'delivered') : undefined,
       assignee: index === 1 ? 'Администратор смены' : undefined,
       reviewOutcome: outcome,
-      permitted: { bonus: true, refund: reason === 'quality', callback: reason !== 'late', delivery: ['wrong','missing-food','missing-extra','other'].includes(reason), requestPhoto: !photos && (reason === 'quality' || reason === 'other') },
+      permitted: { bonus: true, refund: reason === 'quality', callback: index === 1 || initialSettings.rules[reason].callback, delivery: ['wrong','missing-food','missing-extra','other'].includes(reason), requestPhoto: !photos && (reason === 'quality' || reason === 'other') },
       reviewPreferences: refund || bonus || delivery ? undefined : { photoAttached: Boolean(photos), points, preferred },
     }
     const basket = photoCase ? [item, ...order.items.filter(entry => entry.kind === 'extra')] : order.items

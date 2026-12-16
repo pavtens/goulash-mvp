@@ -15,8 +15,8 @@
 .console-panel { min-width:0; padding:18px; margin-bottom:14px; background:var(--paper); border:1px solid var(--edge); border-radius:13px; }
 .console-panel h2 { font-size:18px; margin:0 0 12px; }
 .console-panel p { margin:8px 0; }
-.console-columns,.console-queue { display:grid; gap:14px; grid-template-columns:repeat(2,minmax(0,1fr)); align-items:start; }
-.console-queue { grid-template-columns:minmax(210px,1fr) minmax(0,2fr); }
+.console-columns,.console-queue { display:grid; gap:14px; grid-template-columns:repeat(2,minmax(0,1fr)); }
+.console-queue { grid-template-columns:minmax(210px,1fr) minmax(0,2fr); align-items:start; }
 .console-fields,.console-grid,.console-form { display:grid; gap:11px; }
 .console-grid { grid-template-columns:repeat(auto-fit,minmax(min(100%,210px),1fr)); }
 .console-form { grid-template-columns:repeat(auto-fit,minmax(min(100%,175px),1fr)); align-items:end; }
@@ -80,3 +80,21 @@
 .console-soon { color:#704712; }
 .console-load-more { margin-top:12px; }
 .console-next-action { margin-top:14px; padding:12px; background:#eef7f6; border-radius:9px; }
+
+.console-limit-switch { display:flex; gap:8px; margin-bottom:16px; }
+.console-limit-switch button[aria-pressed=true] { border-color:var(--brand); background:#e1f4ef; font-weight:750; }
+.console-limit-columns { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,210px),1fr)); gap:14px; }
+.console-limit-group { display:grid; align-content:start; gap:10px; min-width:0; margin:0; padding:12px; border:1px solid var(--edge); border-radius:12px; }
+.console-limit-group legend { padding:0 6px; font-weight:700; }
+.console-limit-group p { margin:0; color:var(--muted); font-size:13px; }
+.console-limit-timing { margin-block:14px; }
+
+.console-tester-note { color:#f0fbf9; font-size:14px; }
+
+.console-limit-timing .console-grid { align-items:end; }
+.console-field-caption { display:flex; align-items:baseline; gap:5px; position:relative; }
+.console-field-caption .console-info { position:static; flex:none; margin-inline-start:0; }
+.console-limit-group legend { max-width:100%; }
+.console-limit-switch { align-items:center; }
+.console-compensation-percent { margin-top:14px; }
+.console-compensation-percent .console-grid { align-items:end; }
