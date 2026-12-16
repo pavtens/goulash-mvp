@@ -198,3 +198,5 @@ footer { margin-top: 15px; text-align: center; font-size: 13px; color: var(--mut
 .choice:has(input:disabled) { opacity:.58; cursor:default; }
 
 .next-note .choices { margin-top:8px; gap:3px; }
+
+.review-position-list { display:grid; gap:8px; list-style:none; margin:0 0 4px; padding:0; }

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ChangeEvent, type CSSProperties } from 'react'
 import { createRoot } from 'react-dom/client'
-import { api, ApiError, canRequestClarificationPhoto, canRequestReviewPhoto, commentReasons, incompatible, isCommentReason, missingComplaintComment, isItemEligible, isMonetaryChoice, isGroupReview, isRevisionRequest, orderCompensationRoom, reasonLabel, reasons, redeliveryItems, redeliveryStatuses, reviewRefundAmount, setDemoTransport, type CompensationSelections, type Option, type OrderView, type Ratings, type Reason, type RedeliveryStatus, type Report, type Resolution, type ReviewStatus } from './api'
+import { api, ApiError, canRequestClarificationPhoto, canRequestReviewPhoto, commentReasons, incompatible, isCommentReason, missingComplaintComment, isItemEligible, isMonetaryChoice, isGroupReview, isRevisionRequest, orderCompensationRoom, reasonLabel, reasons, redeliveryItems, redeliveryStatuses, reviewRefundAmount, setDemoTransport, sharedReviewGroups, type CompensationSelections, type Option, type OrderView, type Ratings, type Reason, type RedeliveryStatus, type Report, type Resolution, type ReviewStatus } from './api'
 import { demoStorageKeys, guestWaitText, initialSettings, restaurantPhotoInstruction } from './restaurant-settings'
 import { RestaurantApp } from './restaurant'
 import './styles.css'
@@ -150,11 +150,16 @@ function App({ resetDemo, restoreDemo, updateDemoReview, updateDemoRedelivery }:
     ...group,
     choice: selections[group.reason] ?? (group.options.length === 1 ? group.options[0].id : undefined),
   })) ?? []
+  const commonReview = sharedReviewGroups(selectedGroups)
+  const commonReviewChoice = commonReview.length > 0 && commonReview.every(group => isGroupReview(selections[group.reason]))
+    ? commonReview.some(group => selections[group.reason] === 'review') ? 'review' : 'review-offers'
+    : undefined
   const selectedMoneyTypes = new Set(selectedGroups.map(group => group.choice).filter(isMonetaryChoice))
-  const readyToConfirm = groups ? selectedGroups.every(group => group.choice) && selectedMoneyTypes.size <= 1 : Boolean(effectiveOptionId)
+  const readyToConfirm = groups ? selectedGroups.every(group => group.choice) && selectedMoneyTypes.size <= 1 &&
+    (!commonReview.length || Boolean(commonReviewChoice)) : Boolean(effectiveOptionId)
   const hasMixedMoneyOptions = selectedGroups.some(group => group.options.some(option => option.id === 'bonus') &&
     selectedGroups.some(other => other !== group && other.options.some(option => option.id === 'refund')))
-  const automaticReviews = selectedGroups.filter(group => group.choice === 'review-offers' && group.options.length === 1)
+  const automaticReviews = selectedGroups.filter(group => !commonReview.includes(group) && group.choice === 'review-offers' && group.options.length === 1)
   const automaticDelivery = selectedGroups.filter(group => group.options.some(option => option.id === 'delivery'))
   const reviewGroups = selectedGroups.filter(group => isGroupReview(group.choice) || group.options.every(option => isGroupReview(option.id)))
   const pendingDelivery = reviewGroups.filter(group => group.canRequestDelivery && !automaticDelivery.includes(group))
@@ -401,7 +406,7 @@ function App({ resetDemo, restoreDemo, updateDemoReview, updateDemoRedelivery }:
           setOptions([]); setSelections({}); setWaitForDelivery(false); setOptionId(undefined); setDemoHistory([]); setEditRatings(false)
           reportKey.current = ''; ratingAttempt.current = undefined
           setStep(latest.resolution ? 'result' : 'order')
-          if (orderChanged) setError('Тестовый заказ сменился. Сейчас открыт заказ № ' + latest.order.number + '.')
+          setError('')
           return
         }
         if (latest.resolution) { setStep('result'); return }
@@ -516,7 +521,7 @@ function App({ resetDemo, restoreDemo, updateDemoReview, updateDemoRedelivery }:
     order: !order || currentResult ? 'Ваш заказ' : savedRatings && !editRatings ? (low ? 'Расскажите, что пошло не так' : 'Спасибо за оценку!') : 'Как вам заказ?',
     reasons: 'Что пошло не так?',
     details: 'Уточните детали',
-    options: onlyOption?.id === 'review' || onlyOption?.id === 'review-offers' ? 'Обращение на проверку' : groups ? 'Выберите решение' : (onlyOption?.title ?? 'Как вам удобнее?'),
+    options: onlyOption?.id === 'review' || onlyOption?.id === 'review-offers' ? 'Обращение' : groups ? 'Выберите решение' : (onlyOption?.title ?? 'Как вам удобнее?'),
     result: (result?.option.id === 'review' && (!result.reviewOutcome || result.reviewOutcome.status !== 'approved') ? undefined : redelivery?.title) ?? (isRevisionRequest(reviewStatus) ? 'Уточните детали обращения' : reviewStatus === 'photo-requested' ? 'Нужно фото' : reviewStatus === 'declined' ? 'В компенсации отказано'
       : reviewStatus === 'offers-ready' ? 'Варианты компенсации' : result?.reviewOutcome ? 'Обращение рассмотрено'
       : callbackPending ? result?.waitText ?? result?.option.result ?? 'Перезвоним для уточнения деталей' : result?.option.id === 'review'
@@ -701,7 +706,7 @@ function App({ resetDemo, restoreDemo, updateDemoReview, updateDemoRedelivery }:
               Сбросить выбор компенсации
             </button>}
           </aside>}
-          {selectedGroups.filter(group => !automaticReviews.includes(group)).map(group => {
+          {selectedGroups.filter(group => !automaticReviews.includes(group) && !commonReview.includes(group)).map(group => {
             const deferred = waitingForGroupedDelivery && group.choice === 'delivery'
             const groupReasons = group.reasons ?? [group.reason]
             const hasReviewOption = group.options.some(option => isGroupReview(option.id))
@@ -730,8 +735,25 @@ function App({ resetDemo, restoreDemo, updateDemoReview, updateDemoRedelivery }:
               {deferred && <small className="deferred-delivery-note">Дождитесь нашего решения</small>}
             </fieldset>
           })}
+          {commonReview.length > 0 && <fieldset className="choices compensation-group" disabled={pending || Boolean(reportKey.current)}>
+            <legend>Как вам ответить по этим позициям?</legend>
+            <ul className="review-position-list">{commonReview.map(group => <li key={group.reason}>
+              <strong>{group.items}</strong>
+              <small>{(group.reasons ?? [group.reason]).map(reasonLabel).join(', ')}</small>
+              {automaticDelivery.length > 0 && !group.canRequestDelivery && report.lines.some(line => (group.reasons ?? [group.reason]).includes(line.reason)) &&
+                <small className="compensation-warning">Довоз этого блюда сейчас недоступен</small>}
+            </li>)}</ul>
+            {([{ id: 'review-offers', title: 'На проверку', preference: 'offers' },
+              { id: 'review', title: 'Перезвоните мне', preference: 'callback' }] as const).map(option => <label key={option.id} className="choice">
+              <input type="radio" name="common-review" checked={commonReviewChoice === option.id} onChange={() => setSelections(previous => ({
+                ...previous, ...Object.fromEntries(commonReview.map(group => [
+                  group.reason, option.id === 'review' && group.options.some(choice => choice.id === 'review') ? 'review' : 'review-offers',
+                ])),
+              }))} />
+              <span><strong>{option.title}</strong><small>{guestWaitText(settings, option.preference)}</small></span>
+            </label>)}
+          </fieldset>}
           {automaticReviews.length > 0 && <aside className="next-note">
-            <strong>На проверке</strong>
             {automaticReviews.map(group => <fieldset className="choices" aria-label={group.items} key={group.reason}>
               <strong>{group.items}</strong>
               <small>{(group.reasons ?? [group.reason]).map(reasonLabel).join(', ')}</small>

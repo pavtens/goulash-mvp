@@ -97,6 +97,11 @@ export type GroupChoice = CompensationChoice | 'review-offers' | 'review' | 'rev
 export type CompensationSelections = Partial<Record<Reason, GroupChoice>>
 export const isMonetaryChoice = (choice?: GroupChoice): choice is 'bonus' | 'refund' => choice === 'bonus' || choice === 'refund'
 export const isGroupReview = (choice?: GroupChoice) => choice === 'review' || choice === 'review-offers' || choice === 'review-bonus'
+export function sharedReviewGroups<T extends CompensationGroup>(groups: T[]) {
+  const manual = groups.filter(group => group.options.length && group.options.every(option => isGroupReview(option.id)))
+  const hasCallback = (group: T) => group.options.some(option => option.id === 'review')
+  return manual.length > 1 && manual.some(hasCallback) && manual.some(group => !hasCallback(group)) ? manual : []
+}
 export type RedeliveryStatus = 'created' | 'searching' | 'waiting' | 'assigned' | 'on-way' | 'delayed' | 'delivered'
 export type ReviewStatus = 'approved' | 'photo-requested' | 'declined' | 'offers-ready' | 'revision-requested' | 'revision-photo-requested'
 export const isRevisionRequest = (status?: string) => status === 'revision-requested' || status === 'revision-photo-requested'

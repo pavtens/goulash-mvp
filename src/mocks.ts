@@ -1,5 +1,5 @@
 import { getResponse, delay, http, HttpResponse } from 'msw'
-import { apiUrl, awardedPoints, availableCompensations, canRequestClarificationPhoto, canRequestReviewPhoto, commentReasons, incompatible, missingComplaintComment, isItemEligible, isGroupReview, isMonetaryChoice, isRevisionRequest, orderCompensationRoom, reasonLabel, reasons, redeliveryStatuses, reviewRefundAmount, type CompensationChoice, type CompensationSelections, type Option, type OrderView, type Ratings, type RuleTestInput, type RedeliveryStatus, type Report, type Resolution, type ReviewScope, type ReviewStatus } from './api'
+import { apiUrl, awardedPoints, availableCompensations, canRequestClarificationPhoto, canRequestReviewPhoto, commentReasons, incompatible, missingComplaintComment, isItemEligible, isGroupReview, isMonetaryChoice, isRevisionRequest, orderCompensationRoom, reasonLabel, reasons, redeliveryStatuses, reviewRefundAmount, sharedReviewGroups, type CompensationChoice, type CompensationSelections, type Option, type OrderView, type Ratings, type RuleTestInput, type RedeliveryStatus, type Report, type Resolution, type ReviewScope, type ReviewStatus } from './api'
 import { checkDeliveryTiming, missingItemsPoints, refundForPositions } from './restaurant-rules'
 import { callRequired, caseHandle, demoCompletedPilot, demoNetworkScenarios, demoPoints, demoStorageKeys, guestWaitText, importedDemoPoints, needsRestaurantAction, needsRiskReview, pilotPhase, readyPilotGroups, responseMinutes, usableChannels, initialGroups, initialSettings, normalizeSettings, restaurantPhotoInstruction, type RestaurantSettings, type RestaurantState } from './restaurant-settings'
 import { createDemoStatistics, demoEvidence, reportDate } from './demo-statistics'
@@ -359,7 +359,8 @@ function decision(report: Report, view = read(), allowCombined = true) {
     bonus: view.loyalty !== false && rules.every(rule => rule.bonus) && points > 0,
     refund: rules.every(rule => rule.refund),
     delivery: rules.every(rule => rule.delivery),
-    callback: rules.every(rule => rule.callback),
+    callback: rules.every(rule => rule.callback) ||
+      (!canAutomate && affected.length > 1 && rules.some(rule => rule.callback)),
     requestPhoto: applicable.some(id => settings.rules[id].photo === 'optional') &&
       !restaurantPhotoInstruction(applicable, settings) && !report.photos.length,
   }
@@ -426,6 +427,11 @@ function positionCompensationGroups(report: Report, view: OrderView): NonNullabl
       group.options.push({ id: 'review-offers', title: 'На проверку', detail: guestWaitText(view.settings ?? initialSettings, 'offers') })
     }
   }
+  for (const group of sharedReviewGroups(groups)) {
+    if (!group.options.some(option => option.id === 'review-offers')) {
+      group.options.push({ id: 'review-offers', title: reviewOffers.title, detail: guestWaitText(view.settings ?? initialSettings, 'offers') })
+    }
+  }
   return groups
 }
 
@@ -435,6 +441,7 @@ function resolutionLines(lines: Report['lines'], view: OrderView): Resolution['l
 
 function combineSelections(report: Report, view: OrderView, groups: NonNullable<Option['groups']>, selections: CompensationSelections | undefined, waitForDelivery: boolean) {
   const combined: NonNullable<Resolution['combined']> = { bonusPoints: 0, refundAmount: 0, deliveryLines: [], summary: [] }
+  if (sharedReviewGroups(groups).some(group => !isGroupReview(selections?.[group.reason]))) return
   const selectedChoice = (group: (typeof groups)[number]) =>
     selections?.[group.reason] ?? (group.options.length === 1 ? group.options[0].id : undefined)
   const isPendingDelivery = (group: (typeof groups)[number]) => group.canRequestDelivery &&
@@ -525,7 +532,7 @@ function applyReviewCompensation(view: OrderView, compensation: CompensationChoi
 
 function reportIssue(report: Report, view = read()) {
   const settings = view.settings ?? initialSettings
-  if (report.orderContext && report.orderContext !== view.orderContext) return 'Тестовый заказ сменился. Откройте актуальный заказ и попробуйте снова.'
+  if (report.orderContext && report.orderContext !== view.orderContext) return 'Заказ обновился. Проверьте данные и попробуйте ещё раз.'
   if (view.participating === false) return 'Эта версия заказа не участвует в пилоте.'
   if (settings.windowMinutes < 20) return 'Срок подачи обращения по этому заказу истёк.'
   const selected = report.reasons.map(id => reasons.find(reason => reason.id === id))
@@ -585,7 +592,7 @@ export const handlers = [
     const { orderContext, ...ratings } = await request.json() as Ratings & { orderContext?: string }
     await delay(260)
     const view = read()
-    if (orderContext && orderContext !== view.orderContext) return invalid('Тестовый заказ сменился. Оцените актуальный заказ.')
+    if (orderContext && orderContext !== view.orderContext) return invalid('Заказ обновился. Проверьте данные перед отправкой оценки.')
     save(markPilotOrder({ ...view, ratings }))
     return HttpResponse.json(ratings)
   }),
@@ -604,7 +611,7 @@ export const handlers = [
     const { report, optionId, selections, confirmationKey, waitForDelivery } = await request.json() as { report: Report; optionId: Option['id']; selections?: CompensationSelections; confirmationKey?: string; waitForDelivery?: boolean }
     await delay(360)
     const view = read()
-    if (report.orderContext && report.orderContext !== view.orderContext) return invalid('Тестовый заказ сменился. Откройте актуальный заказ и попробуйте снова.')
+    if (report.orderContext && report.orderContext !== view.orderContext) return invalid('Заказ обновился. Проверьте данные и попробуйте ещё раз.')
     if (view.resolution) return HttpResponse.json(guestResolution(view.resolution))
     const issue = reportIssue(report, view)
     if (issue) return invalid(issue)
@@ -666,7 +673,7 @@ export const handlers = [
     if (!allowed(request)) return expired()
     const { photo, orderContext } = await request.json() as { photo?: Report['photos'][number]; orderContext?: string }
     const view = read()
-    if (orderContext && orderContext !== view.orderContext) return invalid('Тестовый заказ сменился. Откройте актуальный заказ.')
+    if (orderContext && orderContext !== view.orderContext) return invalid('Заказ обновился. Проверьте данные и попробуйте ещё раз.')
     const resolution = view.resolution
     if (!resolution || resolution.option.id !== 'review' || !photo?.data.startsWith('data:image/')) {
       return invalid('Добавьте фото в формате JPEG, PNG или WebP.')
@@ -680,7 +687,7 @@ export const handlers = [
     if (!allowed(request)) return expired()
     const { comment, photos, itemIds, orderContext } = await request.json() as { comment: string; photos: Report['photos']; itemIds: string[]; orderContext?: string }
     const view = read()
-    if (orderContext && orderContext !== view.orderContext) return invalid('Тестовый заказ сменился. Откройте актуальный заказ.')
+    if (orderContext && orderContext !== view.orderContext) return invalid('Заказ обновился. Проверьте данные и попробуйте ещё раз.')
     const current = view.resolution
     if (!current || !isRevisionRequest(current.reviewOutcome?.status)) return invalid('Уточнение уже получено или обращение обновилось.')
     const photoRequired = current.reviewOutcome?.status === 'revision-photo-requested'
@@ -714,7 +721,7 @@ export const handlers = [
     if (!allowed(request)) return expired()
     const { orderContext } = await request.json() as { orderContext?: string }
     const view = read()
-    if (orderContext && orderContext !== view.orderContext) return invalid('Тестовый заказ сменился. Откройте актуальный заказ.')
+    if (orderContext && orderContext !== view.orderContext) return invalid('Заказ обновился. Проверьте данные и попробуйте ещё раз.')
     const resolution = claimDemoRedeliveryBonus()
     return resolution ? HttpResponse.json(guestResolution(resolution)) : invalid('Предложение изменилось. Обновите статус обращения.')
   }),
@@ -723,7 +730,7 @@ export const handlers = [
     const { choice, orderContext } = await request.json() as { choice: 'bonus' | 'callback' | 'delivery' | 'refund'; orderContext?: string }
     if (!['bonus', 'callback', 'delivery', 'refund'].includes(choice)) return invalid('Выберите один из предложенных вариантов.')
     const view = read()
-    if (orderContext && orderContext !== view.orderContext) return invalid('Тестовый заказ сменился. Откройте актуальный заказ.')
+    if (orderContext && orderContext !== view.orderContext) return invalid('Заказ обновился. Проверьте данные и попробуйте ещё раз.')
     const resolution = view.resolution
     if (resolution?.option.id === 'refund' && choice === 'refund') return HttpResponse.json(guestResolution(resolution))
     if (!resolution || resolution.option.id !== 'review') return invalid('Предложение изменилось. Обновите статус обращения.')
