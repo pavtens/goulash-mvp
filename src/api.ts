@@ -192,7 +192,7 @@ export function orderCompensationRoom(resolution: Resolution, order: Order, sett
 export function availableCompensations(resolution: Resolution, room?: ReturnType<typeof orderCompensationRoom>): CompensationChoice[] {
   return compensationChoices.filter(choice => choice === 'bonus'
     ? resolution.permitted?.bonus !== false && !resolution.refundReceived && (!room || room.bonus > 0)
-    : choice === 'refund' ? Boolean(resolution.permitted?.refund && reviewRefundAmount(resolution) && !awardedPoints(resolution) && (!room || room.refund > 0))
+    : choice === 'refund' ? Boolean(resolution.permitted?.refund && !awardedPoints(resolution) && (!room || room.refund > 0))
     : Boolean(resolution.permitted?.delivery && (resolution.wholeOrder || resolution.combined?.deliveryRequest?.lines.length || reviewLines(resolution).length)))
 }
 export function canRequestClarificationPhoto(resolution: Resolution) {

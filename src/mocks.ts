@@ -221,7 +221,8 @@ export function updateDemoReview(status: ReviewStatus | 'submitted-photo' | 'del
   if (status === 'photo-requested' && !canRequestReviewPhoto(resolution)) return view
   if (status === 'approved' && resolution.permitted?.bonus === false) return view
   const offeredCompensations = status === 'offers-ready'
-    ? resolution.offeredCompensations ?? availableCompensations(resolution) : resolution.offeredCompensations
+    ? resolution.offeredCompensations ?? availableCompensations(resolution).filter(choice =>
+      choice !== 'refund' || (reviewRefundAmount(resolution) ?? 0) > 0) : resolution.offeredCompensations
   if (status === 'offers-ready' && !offeredCompensations?.length) return view
   if (status === 'delivery' && resolution.permitted?.delivery === false) return view
   if (status === 'delivery') {
@@ -356,7 +357,7 @@ function decision(report: Report, view = read(), allowCombined = true) {
   const canAutomate = !riskReview && !report.needsReview && !timingNeedsReview && rules.every(rule => rule.handling === 'automatic')
   const permitted = {
     bonus: view.loyalty !== false && rules.every(rule => rule.bonus) && points > 0,
-    refund: rules.every(rule => rule.refund) && refundAmount > 0,
+    refund: rules.every(rule => rule.refund),
     delivery: rules.every(rule => rule.delivery),
     callback: rules.every(rule => rule.callback),
     requestPhoto: applicable.some(id => settings.rules[id].photo === 'optional') &&
@@ -370,7 +371,7 @@ function decision(report: Report, view = read(), allowCombined = true) {
   } : { id: 'bonus', amount: points, title: points + ' баллов', detail: 'Начислим сразу. 1 балл = 1 ₽ при следующем заказе.', result: 'Начислили ' + points + ' баллов на следующий заказ.' }
   const options: Option[] = []
   if (canAutomate && permitted.bonus && withinLimit) options.push(bonus)
-  if (canAutomate && permitted.refund && refundAmount <= refundCapacity) options.push(refundOption(refundAmount))
+  if (canAutomate && permitted.refund && refundAmount > 0 && refundAmount <= refundCapacity) options.push(refundOption(refundAmount))
   if (canAutomate && permitted.delivery && (affected.length || report.wholeOrder)) options.push(applicable.includes('wrong')
     ? { ...delivery, title: report.wholeOrder ? 'Привезти мой заказ' : 'Привезти правильное блюдо' } : delivery)
   const canOfferCompensation = permitted.bonus || permitted.refund || permitted.delivery
@@ -743,7 +744,7 @@ export const handlers = [
       return HttpResponse.json(guestResolution(applyReviewCompensation(view, 'delivery').resolution))
     }
     if (choice === 'refund') {
-      if (!availableCompensations(resolution, room).includes('refund')) return invalid('Денежный возврат недоступен.')
+      if (!availableCompensations(resolution, room).includes('refund') || !(reviewRefundAmount(resolution) ?? 0)) return invalid('Денежный возврат недоступен.')
       return HttpResponse.json(guestResolution(applyReviewCompensation(view, 'refund').resolution))
     }
     if (choice === 'bonus') {
@@ -900,6 +901,7 @@ export const handlers = [
     }
     const bonusAmount = points ?? Math.min(resolution.reviewPreferences?.points ?? 200, room.bonus)
     const refundAmount = refund ?? Math.min(reviewRefundAmount(resolution) ?? 0, room.refund)
+    if (issuesRefund && !refundAmount) return invalid('Укажите сумму возврата в рублях.')
     if (issuesBonus && bonusAmount > settings.operatorLimit && !manager) {
       publish({ ...view, resolution: { ...resolution, needsManager: true } })
       return invalid('Сумма выше лимита администратора. Требуется управляющий.')

@@ -40,6 +40,17 @@ function comparable(state: RestaurantState) {
       : value)
 }
 
+const compensationFields = {
+  reasons: ['rules'],
+  limits: ['windowMinutes', 'minColdDelayMinutes', 'bonusMultiplier', 'sauceBonusPerPair', 'sauceRefundPerPair',
+    'redeliveryDelayPoints', 'orderLimit', 'guestLimit', 'refundOrderLimit', 'refundGuestLimit', 'bonusPercent', 'refundPercent'],
+} as const satisfies Record<string, readonly (keyof RestaurantSettings)[]>
+type CompensationSection = keyof typeof compensationFields
+
+function compensationSettings(settings: RestaurantSettings, section: CompensationSection) {
+  return Object.fromEntries(compensationFields[section].map(key => [key, settings[key]])) as Partial<RestaurantSettings>
+}
+
 function Panel({ title, children }: { title: string; children: ReactNode }) {
   return <section className="console-panel"><h2>{title}</h2>{children}</section>
 }
@@ -54,6 +65,7 @@ export function RestaurantApp() {
   const [data, setData] = useState<RestaurantOverview>()
   const [draft, setDraft] = useState<RestaurantState>()
   const [notice, setNotice] = useState('')
+  const [savedCompensationSections, setSavedCompensationSections] = useState<Partial<Record<CompensationSection, boolean>>>({})
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const [key, setKey] = useState('')
@@ -167,14 +179,14 @@ export function RestaurantApp() {
   const room = resolution && orderView ? orderCompensationRoom(resolution, orderView.order, saved.settings) : { bonus: 0, refund: 0 }
   const compensationOptions = resolution ? availableCompensations(resolution, room) : []
   const offerAfterReview = resolution?.reviewPreferences?.preferred === 'offers' ||
-    (compensationOptions.includes('refund') && !compensationOptions.includes('bonus')) ||
+    compensationOptions.includes('refund') ||
     (resolution?.reviewPreferences?.preferred === 'callback' && Boolean(resolution.calledAt && (resolution.permitted?.delivery || resolution.permitted?.refund)))
   const selectedCompensations = compensationOptions.filter(choice => !offerSelection || offerSelection.includes(choice))
   const recommendedPoints = Math.min(room.bonus, resolution?.reviewPreferences?.points ?? 200)
   const recommendedRefund = Math.min(room.refund, resolution ? reviewRefundAmount(resolution) ?? 0 : 0)
   const invalidPoints = Boolean(customPoints) && (!Number.isInteger(Number(customPoints)) || Number(customPoints) < 1 || Number(customPoints) > room.bonus)
   const refundValue = Number(customRefund)
-  const invalidRefund = Boolean(customRefund) && (!Number.isFinite(refundValue) || refundValue <= 0 ||
+  const invalidRefund = customRefund === '' ? recommendedRefund <= 0 : (!Number.isFinite(refundValue) || refundValue <= 0 ||
     Math.abs(refundValue * 100 - Math.round(refundValue * 100)) > 0.000001 || refundValue > room.refund)
   const directAmountInvalid = (directCompensation === 'bonus' && invalidPoints) || (directCompensation === 'refund' && invalidRefund)
   const redelivery = resolution?.redeliveryStatus ?? 'searching'
@@ -303,6 +315,40 @@ export function RestaurantApp() {
     void perform(async () => applySaved(await api.saveRestaurant(draft!)), 'Настройки сохранены. Гостевой экран обновлён.')
   }
 
+  function compensationSectionChanged(section: CompensationSection) {
+    return JSON.stringify(compensationSettings(settings, section)) !== JSON.stringify(compensationSettings(saved.settings, section))
+  }
+
+  function saveCompensationSection(event: FormEvent, section: CompensationSection) {
+    event.preventDefault()
+    if (!compensationSectionChanged(section)) return
+    const changes = compensationSettings(settings, section)
+    void perform(async () => {
+      const current = savedRef.current ?? saved
+      const updated = await api.saveRestaurant({ ...current, settings: { ...current.settings, ...changes } })
+      savedRef.current = updated
+      setData(previous => previous && { ...previous, state: updated })
+      setDraft(previous => {
+        if (!previous) return updated
+        const localSettings = previous.settings
+        const merged = Object.fromEntries((Object.keys(localSettings) as (keyof RestaurantSettings)[])
+          .filter(key => localSettings[key] !== (key in changes ? changes[key] : current.settings[key]))
+          .map(key => [key, localSettings[key]])) as Partial<RestaurantSettings>
+        return { ...previous, settings: { ...updated.settings, ...merged } }
+      })
+      setSavedCompensationSections(previous => ({ ...previous, [section]: true }))
+    })
+  }
+
+  function compensationSectionNotice(section: CompensationSection) {
+    if (compensationSectionChanged(section)) return <p className="console-error" role="status">Изменения не сохранены.</p>
+    if (savedCompensationSections[section]) return <p className="console-success" role="status">Настройки сохранены. Гостевой экран обновлён.</p>
+  }
+
+  function compensationSectionSave(section: CompensationSection) {
+    return <div className="console-save"><button className="console-primary" disabled={busy || !compensationSectionChanged(section)}>Сохранить</button></div>
+  }
+
   function act(action: Parameters<typeof api.restaurantAction>[0], detail?: string) {
     if (!orderView || !resolution) return
     const isCall = action === 'called' || action === 'call-missed'
@@ -365,7 +411,7 @@ export function RestaurantApp() {
     const max = room[choice]
     return <label>{bonus ? 'Изменить сумму баллов' : 'Изменить сумму компенсации, ₽'}
       <input type="number" min={bonus ? 1 : 0.01} max={max} step={bonus ? 1 : 0.01}
-        value={bonus ? customPoints : customRefund} placeholder={String(bonus ? recommendedPoints : recommendedRefund)}
+        value={bonus ? customPoints : customRefund} placeholder={bonus ? String(recommendedPoints) : recommendedRefund ? String(recommendedRefund) : 'Укажите сумму'}
         onChange={event => (bonus ? setCustomPoints : setCustomRefund)(event.target.value)} />
       <small>Доступно по лимиту заказа до {max} {bonus ? 'баллов' : '₽'}</small>
     </label>
@@ -498,8 +544,9 @@ export function RestaurantApp() {
         </div>}
       </Panel>}
       {activeSection === 'Правила компенсаций' && <>
-        <form onSubmit={saveSettings}>
+        <form onSubmit={event => saveCompensationSection(event, 'reasons')}>
           <Panel title="Решения по причинам">
+            {compensationSectionNotice('reasons')}
             <div className="console-table-wrap"><table className="console-table">
               <thead><tr><th>Причина</th><th>В форме</th><th>Кто решает</th><th>Фото</th><th>Баллы</th><th>Деньги</th><th>Довоз</th><th>Звонок</th></tr></thead>
               <tbody>{reasons.filter(item => item.id !== 'late').map(item => {
@@ -517,8 +564,12 @@ export function RestaurantApp() {
               })}</tbody>
             </table></div>
             <p>У включённой причины должно остаться хотя бы одно решение. Возврат идёт на исходный способ оплаты.</p>
+            {compensationSectionSave('reasons')}
           </Panel>
+        </form>
+        <form onSubmit={event => saveCompensationSection(event, 'limits')}>
           <Panel title="Лимиты компенсаций и сроки">
+            {compensationSectionNotice('limits')}
             <fieldset className="console-limit-group console-limit-timing"><legend>Общие сроки</legend><div className="console-grid">
               <label><span className="console-field-caption"><span>Срок подачи жалобы после доставки, ч</span><Info>Считаем от фактического времени доставки. Когда срок истёк, новую жалобу открыть нельзя.</Info></span>
                 <input type="number" min="0" max="168" step="0.25" required value={settings.windowMinutes / 60}
@@ -568,7 +619,7 @@ export function RestaurantApp() {
                 })}
               </div>
             </fieldset>
-            {saveBar}
+            {compensationSectionSave('limits')}
           </Panel>
         </form>
         <Panel title="Какое решение увидит гость">
@@ -708,7 +759,7 @@ export function RestaurantApp() {
               {!!resolution.requestedDelivery?.length && <div><dt>Гость просит довезти</dt><dd>{resolution.requestedDelivery.join(', ')}</dd></div>}
               {resolution.combined && <div><dt>Решения по позициям</dt><dd>{resolution.combined.summary.join('; ')}</dd></div>}
               {waiting && compensationOptions.includes('bonus') && <div><dt>Рекомендация по баллам</dt><dd>{recommendedPoints} баллов</dd></div>}
-              {waiting && compensationOptions.includes('refund') && <div><dt>Рекомендация по возврату</dt><dd>{recommendedRefund} ₽</dd></div>}
+              {waiting && compensationOptions.includes('refund') && recommendedRefund > 0 && <div><dt>Рекомендация по возврату</dt><dd>{recommendedRefund} ₽</dd></div>}
               {timing && <div><dt>Тайминги доставки</dt><dd>Ожидание курьера {timing.waitForCourierMinutes ?? '—'} мин. · в пути {timing.inTransitMinutes ?? '—'} мин. · опоздание {timing.lateByMinutes ?? '—'} мин.</dd></div>}
             </dl>
             {resolution.wholeOrder && <p>Перепутали весь заказ.</p>}
