@@ -752,8 +752,14 @@ export function RestaurantApp() {
                 const key = decisionKey(position.id)
                 const draft = positionDrafts[key]
                 return <fieldset className="console-position-decision" key={key} disabled={busy}>
-                  <legend>{position.positions}{position.unitPrice !== undefined && ' · ' + position.unitPrice.toLocaleString('ru-RU') + ' ₽ за шт.'}</legend>
-                  {position.reasons.length > 0 && <small>{position.reasons.map(reasonLabel).join(' · ')}</small>}
+                  <legend className="sr-only">{position.positions}</legend>
+                  <div className="console-position-heading">
+                    <div>
+                      <strong>{position.positions}</strong>
+                      {position.reasons.length > 0 && <small>{position.reasons.map(reasonLabel).join(' · ')}</small>}
+                    </div>
+                    {position.unitPrice !== undefined && <span>{position.unitPrice.toLocaleString('ru-RU')} ₽ за шт.</span>}
+                  </div>
                   <label>Решение<select value={draft?.choice ?? ''} onChange={event => {
                     const choice = event.target.value as PositionDecision['choice'] | ''
                     setPositionDrafts(previous => {

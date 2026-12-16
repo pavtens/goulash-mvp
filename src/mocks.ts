@@ -106,9 +106,19 @@ function overview() {
   const samples = fixtures.archive.map(view => {
     const base = view.resolution!
     const changes = edited[base.number]
-    return changes ? { ...view, resolution: { ...changes, lines: base.lines, comment: base.comment,
+    const rule = base.permitted!
+    if (!changes || changes.reasons?.join(',') !== base.reasons?.join(',') ||
+      changes.lines.some(line => !base.lines.some(original => original.item === line.item && original.reason === line.reason) &&
+        !(base.lines.length === 0 && Boolean(changes.clarificationReceivedAt))) ||
+      (changes.refundReceived && !rule.refund) || (changes.redeliveryStatus && !rule.delivery) ||
+      (awardedPoints(changes) > 0 && !rule.bonus) ||
+      (changes.reviewPreferences?.preferred === 'callback' && !rule.callback)) return view
+
+    const offeredCompensations = changes.offeredCompensations?.filter(choice => rule[choice])
+    if (changes.reviewOutcome?.status === 'offers-ready' && offeredCompensations?.length === 0) return view
+    return { ...view, resolution: { ...changes, permitted: rule, offeredCompensations,
       photos: base.photos ?? (changes.reviewPhotoReceived ? [demoEvidence(base.lines[0]?.item === 'Вок с курицей' ? 17 : 16)] : changes.photos),
-    } } : view
+    } }
   })
   const current = read(state)
   const manualOrders = [...otherOrders, ...readArchive()]
