@@ -80,8 +80,16 @@ textarea { min-height: 70px; padding: 8px; resize: vertical; font-weight: 450; }
 .complaint-comment-text { white-space:pre-line; overflow-wrap:anywhere; }
 .attachment { display: flex; align-items: center; justify-content: space-between; gap: 10px; overflow-wrap: anywhere; }
 .attachment .secondary { margin: 0; }
-.result-items { display: grid; gap: 7px; list-style: none; padding: 12px; border-radius: 12px; background: #fcf4e9; margin: 15px 0; }
-.result-items li { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.result-layout { display:grid; gap:12px; margin-top:16px; }
+.outcome-card { display:grid; gap:8px; min-width:0; padding:14px; border:1px solid var(--line); border-radius:14px; background:#fcf7f0; }
+.outcome-card h2 { margin:0; font-size:17px; line-height:1.3; }
+.outcome-card p { margin:0; font-size:14px; }
+.outcome-card .primary,.outcome-card .outline,.outcome-card .attachments,.outcome-card .comment { margin-top:4px; }
+.outcome-positions { display:grid; gap:0; list-style:none; margin:0; padding:0; }
+.outcome-positions li { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:baseline; gap:4px 12px; padding:7px 0; border-top:1px solid var(--line); }
+.outcome-positions li:last-child { padding-bottom:4px; }
+.outcome-positions li span { min-width:0; overflow-wrap:anywhere; }
+.outcome-amount { margin-inline-start:auto; font-size:14px; font-weight:700; color:#2d5938; }
 .return-note { margin: 14px 0 0; font-size: 14px; }
 .error { margin: 12px 0 0; color: #94291d; font-weight: 620; }
 footer { margin-top: 15px; text-align: center; font-size: 13px; color: var(--muted); }
@@ -177,8 +185,6 @@ footer { margin-top: 15px; text-align: center; font-size: 13px; color: var(--mut
 .compensation-group > small { color: var(--muted); }
 .compensation-group .next-note { margin: 0; }
 
-.result-line-reason { display:block; color:var(--muted); font-weight:400; margin-top:3px; }
-
 .guest-demo-page { display:flex; flex-direction:column; min-height:100vh; }
 .guest-demo-page > .shell { flex:0 0 auto; }
 .guest-tester { align-self:stretch; margin-top:auto; font-size:14px; --brand:#087e73; --edge:#d9e7e5; --paper:#fff; --ink:#172a2c; }
@@ -200,3 +206,7 @@ footer { margin-top: 15px; text-align: center; font-size: 13px; color: var(--mut
 .next-note .choices { margin-top:8px; gap:3px; }
 
 .review-position-list { display:grid; gap:8px; list-style:none; margin:0 0 4px; padding:0; }
+
+.next-note + .compensation-group { margin-top:16px; }
+
+.outcome-declined { margin-inline-start:auto; font-size:14px; font-weight:700; color:#842c24; }

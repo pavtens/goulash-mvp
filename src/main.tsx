@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ChangeEvent, type CSSProperties } from 'react'
 import { createRoot } from 'react-dom/client'
-import { api, ApiError, canRequestClarificationPhoto, canRequestReviewPhoto, commentReasons, incompatible, isCommentReason, missingComplaintComment, isItemEligible, isMonetaryChoice, isGroupReview, isRevisionRequest, orderCompensationRoom, reasonLabel, reasons, redeliveryItems, redeliveryStatuses, reviewRefundAmount, setDemoTransport, sharedReviewGroups, type CompensationSelections, type Option, type OrderView, type Ratings, type Reason, type RedeliveryStatus, type Report, type Resolution, type ReviewStatus } from './api'
+import { api, ApiError, canRequestClarificationPhoto, canRequestReviewPhoto, commentReasons, completedCompensations, incompatible, isCommentReason, missingComplaintComment, isItemEligible, isMonetaryChoice, isGroupReview, isRevisionRequest, orderCompensationRoom, positionNames, reasonLabel, reasons, redeliveryItems, redeliveryStatuses, reviewLines, reviewReasons, reviewRefundAmount, setDemoTransport, sharedReviewGroups, type CompensationSelections, type Option, type OrderView, type Ratings, type Reason, type RedeliveryStatus, type Report, type Resolution, type ReviewStatus } from './api'
 import { demoStorageKeys, guestWaitText, initialSettings, restaurantPhotoInstruction } from './restaurant-settings'
 import { RestaurantApp } from './restaurant'
 import './styles.css'
@@ -26,6 +26,49 @@ type DemoStep = {
   selections: CompensationSelections
   waitForDelivery: boolean
   editRatings: boolean
+}
+
+function ResultPositions({ lines, wholeOrder, reasons: reasonIds }: { lines: Resolution['lines']; wholeOrder?: boolean; reasons?: Reason[] }) {
+  if (wholeOrder) return <ul className="outcome-positions"><li><strong>Весь заказ</strong></li></ul>
+  if (!lines.length) return reasonIds?.length
+    ? <ul className="outcome-positions">{reasonIds.map(reason => <li key={reason}><strong>{reasonLabel(reason)}</strong></li>)}</ul> : null
+  const positions = new Map<string, { quantity: number; reasons: Set<Reason> }>()
+  for (const line of lines) {
+    const position = positions.get(line.item) ?? { quantity: 0, reasons: new Set<Reason>() }
+    position.quantity = Math.max(position.quantity, line.quantity)
+    position.reasons.add(line.reason)
+    positions.set(line.item, position)
+  }
+  return <ul className="outcome-positions">{[...positions].map(([item, position]) => <li key={item}>
+    <span><strong>{item}</strong>{reasonIds && <small>{[...position.reasons].map(reasonLabel).join(' · ')}</small>}</span>
+    {position.quantity > 1 && <small>{position.quantity} шт.</small>}
+  </li>)}</ul>
+}
+
+function CompensationOutcome({ result }: { result: Resolution }) {
+  const compensation = completedCompensations(result)
+  const delayBonuses = [
+    ...(result.originalLatenessBonus ? [{ label: 'За опоздание заказа', amount: result.latenessPoints ?? 200 }] : []),
+    ...(result.redeliveryBonus ? [{ label: 'За ожидание довоза', amount: result.delayPoints ?? 200 }] : []),
+  ]
+  if (!compensation.length && !delayBonuses.length) return null
+  const hasBonus = delayBonuses.length > 0 || compensation.some(entry => entry.type === 'bonus')
+  const hasRefund = compensation.some(entry => entry.type === 'refund')
+  return <section className="outcome-card" aria-label="Компенсация">
+    <h2>{hasBonus && hasRefund ? 'Компенсация оформлена' : hasRefund ? 'Возврат оформлен' : 'Баллы начислены'}</h2>
+    <ul className="outcome-positions">
+      {compensation.map((entry, index) => <li key={index}>
+        <span><strong>{entry.positions || (entry.insteadOfDelivery ? 'Вместо довоза' : 'По обращению')}</strong>
+          {entry.positions && entry.insteadOfDelivery && <small>Вместо довоза</small>}
+          {entry.note && <small>{entry.note}</small>}</span>
+        <span className="outcome-amount">{entry.type === 'bonus'
+          ? '+' + entry.amount.toLocaleString('ru-RU') + ' баллов' : entry.amount.toLocaleString('ru-RU') + ' ₽ к возврату'}</span>
+      </li>)}
+      {delayBonuses.map(entry => <li key={entry.label}><strong>{entry.label}</strong><span className="outcome-amount">+{entry.amount} баллов</span></li>)}
+    </ul>
+    {hasRefund && <p>Деньги вернутся на исходный способ оплаты.</p>}
+    {hasBonus && <p>Баллы можно использовать при следующем заказе.</p>}
+  </section>
 }
 
 function Stars({ label, value, onChange }: { label: string; value?: number; onChange: (value: number) => void }) {
@@ -531,16 +574,26 @@ function App({ demoMode, restoreDemo, updateDemoReview, updateDemoRedelivery }: 
     void run(() => submitResolution(option), 'Не удалось отправить обращение. Повторите попытку.')
   }
 
+  const reviewHeading = isRevisionRequest(reviewStatus) ? 'Уточните детали обращения'
+    : reviewStatus === 'photo-requested' ? 'Нужно фото'
+    : reviewStatus === 'offers-ready' ? 'Варианты компенсации'
+    : reviewStatus === 'declined' ? 'В компенсации отказано'
+    : callbackPending ? 'Перезвоним вам' : 'Обращение на проверке'
+  const showReviewOutcome = result?.option.id === 'review' && !result.positionDecisions?.length &&
+    reviewStatus !== 'approved' && reviewStatus !== 'declined'
+  const declinedPositions = result?.positionDecisions?.filter(entry => entry.choice === 'decline') ??
+    (result && reviewStatus === 'declined' ? [{
+      id: 'legacy-decline',
+      positions: positionNames(reviewLines(result), result.wholeOrder) || reviewReasons(result)?.map(reasonLabel).join(', ') || 'Обращение',
+      note: result.reviewOutcome?.message,
+    }] : [])
+
   const title = expired ? 'Ссылка больше не действует' : {
     order: !order || currentResult ? 'Ваш заказ' : savedRatings && !editRatings ? (low ? 'Расскажите, что пошло не так' : 'Спасибо за оценку!') : 'Как вам заказ?',
     reasons: 'Что пошло не так?',
     details: 'Уточните детали',
     options: onlyOption?.id === 'review' || onlyOption?.id === 'review-offers' ? 'Обращение' : groups ? 'Выберите решение' : (onlyOption?.title ?? 'Как вам удобнее?'),
-    result: (result?.option.id === 'review' && (!result.reviewOutcome || result.reviewOutcome.status !== 'approved') ? undefined : redelivery?.title) ?? (isRevisionRequest(reviewStatus) ? 'Уточните детали обращения' : reviewStatus === 'photo-requested' ? 'Нужно фото' : reviewStatus === 'declined' ? 'В компенсации отказано'
-      : reviewStatus === 'offers-ready' ? 'Варианты компенсации' : result?.reviewOutcome ? 'Обращение рассмотрено'
-      : callbackPending ? result?.waitText ?? result?.option.result ?? 'Перезвоним для уточнения деталей' : result?.option.id === 'review'
-      ? 'Обращение на проверке' : result?.option.id === 'feedback' ? 'Обращение закрыто'
-        : result?.option.id === 'refund' ? 'Возврат оформлен' : result?.combined ? 'Решения подтверждены' : 'Баллы начислены'),
+    result: 'Статус обращения',
   }[step]
 
   const reasonPicker = <>
@@ -727,7 +780,7 @@ function App({ demoMode, restoreDemo, updateDemoReview, updateDemoRedelivery }: 
             const hasReviewOption = group.options.some(option => isGroupReview(option.id))
             const includesPositions = report.lines.some(line => groupReasons.includes(line.reason))
             const deliveryHint = canWaitForDelivery
-              ? 'Для довоза вместе с ' + pendingDeliveryItems + ' выберите «Хочу довоз отмеченных и на рассмотрении» ниже.'
+              ? 'Для общего довоза с позициями на рассмотрении отметьте галочку ниже.'
               : ''
             return <fieldset className="choices compensation-group" key={group.reason} disabled={pending || Boolean(reportKey.current)}>
               <legend>{group.items}</legend>
@@ -811,82 +864,99 @@ function App({ demoMode, restoreDemo, updateDemoReview, updateDemoRedelivery }: 
           {currentResult ? 'К статусу обращения' : pending ? 'Подтверждаем…' : error ? 'Повторить подтверждение'
             : awaitingReview || hasPendingGroup || waitingForGroupedDelivery ? 'Отправить обращение' : 'Подтвердить'}
         </button>
-        {awaitingReview && !onlyOption && !currentResult && <aside className="next-note">
-          <strong>Что дальше</strong>
-          <p>{guestWaitText(settings, effectiveOptionId === 'review' ? 'callback' : effectiveOptionId === 'review-offers' ? 'offers' : undefined)}</p>
-        </aside>}
+
       </>}
 
       {!expired && step === 'result' && result && <>
-        {!!result.requestedDelivery?.length && result.combined?.deliveryRequest && <p>Проверим возможность довоза: {result.requestedDelivery.join(', ')}.</p>}
-        {!!result.combined?.summary.length && <ul className="result-items">{result.combined.summary.map(text => <li key={text}>{text}</li>)}</ul>}
-        {!callbackPending && <p>{result.reviewOutcome?.message ?? result.waitText ??
-          (redeliveryStatus === 'waiting' && !replacementPoints ? 'Продолжаем искать курьера.' : redelivery?.message) ?? result.option.result}</p>}
-        {redelivery && result.option.id === 'review' && <aside className="next-note"><strong>{redelivery.title}</strong><p>{redelivery.message}</p></aside>}
-        {redelivery && redeliveryItems(result) && <p>В довозе: {redeliveryItems(result)}</p>}
-        {result.originalLatenessBonus && <p>За опоздание исходного заказа начислили {result.latenessPoints ?? 200} баллов.</p>}
-        {result.reviewPhotoReceived && !result.reviewOutcome && <p>Фото получили. Продолжаем проверку.</p>}
-        {reviewStatus === 'photo-requested' && <div className="attachments">Добавить фото
-          <small>JPEG, PNG или WebP, до 2 МБ.</small>
-          <PhotoPicker disabled={pending} onChange={sendRequestedPhoto} />
-        </div>}
-        {isRevisionRequest(reviewStatus) && <>
-          {result.comment && <p className="complaint-comment-text"><strong>Ваш комментарий:</strong> {result.comment}</p>}
-          {result.clarifications?.map((message, index) => <p key={index}><strong>Ваше уточнение:</strong> {message}</p>)}
-          <label className="comment">Что хотите уточнить?
-            <textarea maxLength={500} value={revisionComment} disabled={pending} onChange={event => setRevisionComment(event.target.value)} />
-          </label>
-          {!result.lines.length && !result.wholeOrder && result.reasons?.includes('other') && order && <fieldset className="position-group" disabled={pending}>
-            <legend>Уточните позицию, если проблема с блюдом</legend>
-            {order.items.map(item => <label className="choice" key={item.id}>
-              <input type="checkbox" checked={revisionItems.includes(item.id)} onChange={event => setRevisionItems(previous =>
-                event.target.checked ? [...previous, item.id] : previous.filter(id => id !== item.id))} />{item.name}
-            </label>)}
-          </fieldset>}
-          <div className="attachments">
-            {reviewStatus === 'revision-photo-requested' && <strong>Новое фото обязательно</strong>}
-            <PhotoPicker multiple required={reviewStatus === 'revision-photo-requested'} disabled={pending || revisionPhotos.length >= 3}
-              onChange={event => addPhotos(event, true)} />
-            <small>Новых фото: {revisionPhotos.length} из 3</small>
-            {revisionPhotos.map((photo, index) => <div className="attachment" key={index}><span>{photo.name}</span>
-              <button type="button" className="secondary" disabled={pending} aria-label={'Убрать фото ' + photo.name}
-                onClick={() => { setRevisionPhotos(previous => previous.filter((_, position) => position !== index)); setPhotoError('') }}>Убрать</button>
-            </div>)}
-            {photoError && <p className="error" role="alert">{photoError}</p>}
-          </div>
-          <button className="primary" disabled={pending || (reviewStatus === 'revision-photo-requested' && !revisionPhotos.length) ||
-            (!revisionComment.trim() && !revisionPhotos.length && !revisionItems.length)}
-            onClick={() => void run(async () => {
-              applyStatusUpdate(await api.submitClarification(revisionComment, revisionPhotos, revisionItems, view?.orderContext))
-              setRevisionComment(''); setRevisionPhotos([]); setRevisionItems([]); setPhotoError('')
-            }, 'Не удалось отправить уточнение. Попробуйте ещё раз.')}>Отправить уточнение</button>
-        </>}
-        {reviewStatus === 'offers-ready' && <div className="choices">
-          {(result.offeredCompensations ? result.offeredCompensations.includes('bonus') : result.permitted?.bonus !== false) && <button className="primary" disabled={pending} onClick={() =>
-            void run(async () => applyStatusUpdate(await api.chooseReviewOffer('bonus', view?.orderContext)), 'Не удалось начислить баллы. Попробуйте ещё раз.')
-          }>Получить {result.reviewPreferences?.points ?? 200} баллов</button>}
-          {redeliveryItems(result, true) && (result.offeredCompensations ? result.offeredCompensations.includes('delivery') : result.permitted?.delivery) && <button className="outline" disabled={pending} onClick={() =>
-            void run(async () => applyStatusUpdate(await api.chooseReviewOffer('delivery', view?.orderContext)), 'Не удалось оформить довоз. Попробуйте ещё раз.')
-          }>{'Оформить довоз · ' + redeliveryItems(result, true)}</button>}
-          {(result.offeredCompensations ? result.offeredCompensations.includes('refund') : result.permitted?.refund) && <button className="outline" disabled={pending} onClick={() =>
-            void run(async () => applyStatusUpdate(await api.chooseReviewOffer('refund', view?.orderContext)), 'Не удалось оформить возврат. Попробуйте ещё раз.')
-          }>Вернуть {reviewRefundAmount(result)} ₽</button>}
-          {!result.offeredCompensations && result.permitted?.callback !== false && <button className="outline" disabled={pending} onClick={() =>
-            void run(async () => applyStatusUpdate(await api.chooseReviewOffer('callback', view?.orderContext)), 'Не удалось заказать звонок. Попробуйте ещё раз.')
-          }>Перезвоните мне</button>}
-        </div>}
-        {result.redeliveryBonus && !result.refundReceived && redelivery && <p>За ожидание начислили {result.delayPoints ?? 200} баллов.</p>}
-        {replacementPoints > 0 && (redeliveryStatus === 'waiting' || redeliveryStatus === 'delayed') && (result.combined?.deliveryCanSwitchToBonus ?? result.permitted?.bonus) !== false && (<>
-            <button className="outline" disabled={pending} onClick={() =>
-              void run(async () => applyStatusUpdate(await api.claimRedeliveryBonus(view?.orderContext)), 'Не удалось начислить баллы. Попробуйте ещё раз.')
-            }>Получить {replacementPoints} баллов вместо довоза</button>
-            <small>При выборе баллов довоз отменится.</small>
-          </>)}
-        {(result.lines.length > 0 || result.wholeOrder) && <ul className="result-items">
-          {result.wholeOrder && <li>Перепутали весь заказ</li>}
-          {result.lines.map(line => <li key={line.reason + ':' + line.item}><span>{line.item}{result.option.id === 'review' && <small className="result-line-reason">{reasonLabel(line.reason)}</small>}</span><strong>{line.quantity} шт.</strong></li>)}
-        </ul>}
-        {waitingForOffers && <p className="return-note">{notificationText}</p>}
+        <div className="result-layout">
+          <CompensationOutcome result={result} />
+          {!!result.combined?.deliveredLines?.length && <section className="outcome-card" aria-label="Доставленные позиции">
+            <h2>Довоз доставлен</h2>
+            <ResultPositions lines={result.combined.deliveredLines} />
+          </section>}
+          {redelivery && <section className="outcome-card" aria-label="Довоз">
+            <h2>Довоз</h2>
+            <ResultPositions lines={result.combined?.deliveryLines ?? result.lines} wholeOrder={result.wholeOrder} />
+            <strong>{redelivery.title}</strong>
+            {result.positionDecisions?.filter(entry => entry.choice === 'delivery' && entry.note).map(entry =>
+              <small key={entry.id}>{entry.positions} · {entry.note}</small>)}
+            <p>{redeliveryStatus === 'waiting' && !replacementPoints ? 'Продолжаем искать курьера.' : redelivery.message}</p>
+            {replacementPoints > 0 && (redeliveryStatus === 'waiting' || redeliveryStatus === 'delayed') &&
+              (result.combined?.deliveryCanSwitchToBonus ?? result.permitted?.bonus) !== false && <>
+                <button className="outline" disabled={pending} onClick={() =>
+                  void run(async () => applyStatusUpdate(await api.claimRedeliveryBonus(view?.orderContext)), 'Не удалось начислить баллы. Попробуйте ещё раз.')
+                }>Получить {replacementPoints} баллов вместо довоза</button>
+                <small>При выборе баллов довоз отменится.</small>
+              </>}
+          </section>}
+          {showReviewOutcome && <section className="outcome-card" aria-label="Проверка обращения">
+            <h2>{reviewHeading}</h2>
+            <ResultPositions lines={reviewLines(result)} wholeOrder={result.wholeOrder} reasons={reviewReasons(result) ?? []} />
+            <p>{result.reviewOutcome?.message ?? result.waitText ?? result.option.result}</p>
+            {!!result.requestedDelivery?.length && result.combined?.deliveryRequest && <small>Проверим, сможем ли довезти: {result.requestedDelivery.join(', ')}.</small>}
+            {result.reviewPhotoReceived && !result.reviewOutcome && <small>Фото получили. Продолжаем проверку.</small>}
+            {reviewStatus === 'photo-requested' && <div className="attachments">Добавить фото
+              <small>JPEG, PNG или WebP, до 2 МБ.</small>
+              <PhotoPicker disabled={pending} onChange={sendRequestedPhoto} />
+            </div>}
+            {isRevisionRequest(reviewStatus) && <>
+              {result.comment && <p className="complaint-comment-text"><strong>Ваш комментарий:</strong> {result.comment}</p>}
+              {result.clarifications?.map((message, index) => <p key={index}><strong>Ваше уточнение:</strong> {message}</p>)}
+              <label className="comment">Что хотите уточнить?
+                <textarea maxLength={500} value={revisionComment} disabled={pending} onChange={event => setRevisionComment(event.target.value)} />
+              </label>
+              {!result.lines.length && !result.wholeOrder && result.reasons?.includes('other') && order && <fieldset className="position-group" disabled={pending}>
+                <legend>Уточните позицию, если проблема с блюдом</legend>
+                {order.items.map(item => <label className="choice" key={item.id}>
+                  <input type="checkbox" checked={revisionItems.includes(item.id)} onChange={event => setRevisionItems(previous =>
+                    event.target.checked ? [...previous, item.id] : previous.filter(id => id !== item.id))} />{item.name}
+                </label>)}
+              </fieldset>}
+              <div className="attachments">
+                {reviewStatus === 'revision-photo-requested' && <strong>Новое фото обязательно</strong>}
+                <PhotoPicker multiple required={reviewStatus === 'revision-photo-requested'} disabled={pending || revisionPhotos.length >= 3}
+                  onChange={event => addPhotos(event, true)} />
+                <small>Новых фото: {revisionPhotos.length} из 3</small>
+                {revisionPhotos.map((photo, index) => <div className="attachment" key={index}><span>{photo.name}</span>
+                  <button type="button" className="secondary" disabled={pending} aria-label={'Убрать фото ' + photo.name}
+                    onClick={() => { setRevisionPhotos(previous => previous.filter((_, position) => position !== index)); setPhotoError('') }}>Убрать</button>
+                </div>)}
+                {photoError && <p className="error" role="alert">{photoError}</p>}
+              </div>
+              <button className="primary" disabled={pending || (reviewStatus === 'revision-photo-requested' && !revisionPhotos.length) ||
+                (!revisionComment.trim() && !revisionPhotos.length && !revisionItems.length)}
+                onClick={() => void run(async () => {
+                  applyStatusUpdate(await api.submitClarification(revisionComment, revisionPhotos, revisionItems, view?.orderContext))
+                  setRevisionComment(''); setRevisionPhotos([]); setRevisionItems([]); setPhotoError('')
+                }, 'Не удалось отправить уточнение. Попробуйте ещё раз.')}>Отправить уточнение</button>
+            </>}
+            {reviewStatus === 'offers-ready' && <div className="choices">
+              {(result.offeredCompensations ? result.offeredCompensations.includes('bonus') : result.permitted?.bonus !== false) && <button className="primary" disabled={pending} onClick={() =>
+                void run(async () => applyStatusUpdate(await api.chooseReviewOffer('bonus', view?.orderContext)), 'Не удалось начислить баллы. Попробуйте ещё раз.')
+              }>Получить {result.reviewPreferences?.points ?? 200} баллов</button>}
+              {redeliveryItems(result, true) && (result.offeredCompensations ? result.offeredCompensations.includes('delivery') : result.permitted?.delivery) && <button className="outline" disabled={pending} onClick={() =>
+                void run(async () => applyStatusUpdate(await api.chooseReviewOffer('delivery', view?.orderContext)), 'Не удалось оформить довоз. Попробуйте ещё раз.')
+              }>{'Оформить довоз · ' + redeliveryItems(result, true)}</button>}
+              {(result.offeredCompensations ? result.offeredCompensations.includes('refund') : result.permitted?.refund) && <button className="outline" disabled={pending} onClick={() =>
+                void run(async () => applyStatusUpdate(await api.chooseReviewOffer('refund', view?.orderContext)), 'Не удалось оформить возврат. Попробуйте ещё раз.')
+              }>Вернуть {reviewRefundAmount(result)} ₽</button>}
+              {!result.offeredCompensations && result.permitted?.callback !== false && <button className="outline" disabled={pending} onClick={() =>
+                void run(async () => applyStatusUpdate(await api.chooseReviewOffer('callback', view?.orderContext)), 'Не удалось заказать звонок. Попробуйте ещё раз.')
+              }>Перезвоните мне</button>}
+            </div>}
+            {waitingForOffers && notificationText && <small>{notificationText}</small>}
+          </section>}
+          {declinedPositions.length > 0 && <section className="outcome-card" aria-label="Решения по позициям">
+            <h2>Решения по позициям</h2>
+            <ul className="outcome-positions">{declinedPositions.map(entry => <li key={entry.id}>
+              <span><strong>{entry.positions}</strong>{entry.note && <small>{entry.note}</small>}</span>
+              <span className="outcome-declined">В компенсации отказано</span>
+            </li>)}</ul>
+          </section>}
+          {result.option.id === 'feedback' && <section className="outcome-card">
+            <h2>Обращение закрыто</h2><p>{result.option.result}</p>
+          </section>}
+        </div>
         {!appMode && waitingForUpdate && <p className="return-note">Статус можно проверить по той же ссылке.</p>}
       </>}
 

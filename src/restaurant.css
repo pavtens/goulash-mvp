@@ -98,3 +98,10 @@
 .console-limit-switch { align-items:center; }
 .console-compensation-percent { margin-top:14px; }
 .console-compensation-percent .console-grid { align-items:end; }
+
+.console-position-decision { display:grid; gap:9px; margin:0; min-width:0; padding:12px; border:1px solid var(--edge); border-radius:9px; background:var(--paper); }
+.console-position-decision legend { padding:0 6px; font-weight:700; max-width:100%; overflow-wrap:anywhere; }
+.console-position-decision small { color:var(--muted); }
+.console-decision-results { display:grid; gap:8px; padding:0; margin:8px 0 0; list-style:none; }
+.console-decision-results li { display:flex; flex-wrap:wrap; justify-content:space-between; gap:4px 12px; padding-top:8px; border-top:1px solid var(--edge); }
+.console-decision-results small { flex-basis:100%; }

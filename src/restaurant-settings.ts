@@ -220,7 +220,7 @@ export function demoStatus(resolution: Resolution) {
     return resolution.redeliveryStatus === 'delivered' ? 'Доставлено' : 'Довоз'
   }
   switch (resolution.reviewOutcome?.status) {
-    case 'declined': return 'Отказ'
+    case 'declined': return resolution.refundReceived || (resolution.combined?.bonusPoints ?? 0) > 0 ? 'Решено' : 'Отказ'
     case 'approved': return 'Решено'
     case 'photo-requested': return 'Ждём фото'
     case 'revision-requested':

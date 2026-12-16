@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react'
-import { api, awardedPoints, availableCompensations, canRequestClarificationPhoto, canRequestReviewPhoto, isItemEligible, orderCompensationRoom, reasonLabel, reasons, redeliveryItems, redeliveryStatuses, reviewLines, reviewRefundAmount, type CompensationChoice, type Reason, type RestaurantOverview } from './api'
+import { api, awardedPoints, canRequestClarificationPhoto, canRequestReviewPhoto, completedCompensations, isItemEligible, orderCompensationRoom, positionNames, reasonLabel, reasons, redeliveryItems, redeliveryStatuses, type PositionDecision, type Reason, type RestaurantOverview } from './api'
+import { reviewPositions, validatePositionDecisions } from './review-decision'
 import { callRequired, caseHandle, demoCompletedPilot, demoPoints, groupLabels, demoStatus, demoStorageKeys, guestWaitText, importedDemoPoints, needsRestaurantAction, needsRiskReview, percentageReasons, pilotPhase, readyPilotGroups, usableChannels, initialSettings, type Channel, type ComplaintRule, type NetworkScenario, type PilotGroup, type PointId, type RestaurantSettings, type RestaurantState } from './restaurant-settings'
 import { reportDate } from './demo-statistics'
 import { PilotResults } from './pilot-results'
@@ -86,10 +87,8 @@ export function RestaurantApp() {
   const [note, setNote] = useState('')
   const [callCaseId, setCallCaseId] = useState('')
   const [callDetails, setCallDetails] = useState('')
-  const [directCompensation, setDirectCompensation] = useState<CompensationChoice | ''>('')
-  const [customPoints, setCustomPoints] = useState('')
-  const [customRefund, setCustomRefund] = useState('')
-  const [offerSelection, setOfferSelection] = useState<CompensationChoice[]>()
+  const [positionDrafts, setPositionDrafts] = useState<Record<string, PositionDecision>>({})
+  const [clarificationOpen, setClarificationOpen] = useState(false)
   const [filter, setFilter] = useState('Все')
   const [reasonFilter, setReasonFilter] = useState('')
   const [caseId, setCaseId] = useState('')
@@ -176,25 +175,19 @@ export function RestaurantApp() {
   const callOpen = Boolean(canCall && (onlyCall || (orderView && caseHandle(orderView) === callCaseId)))
   const phone = orderView?.restaurantContactPhone?.replace(/[\s()-]/g, '')
   const callablePhone = phone && /^\+?\d{7,15}$/.test(phone) ? phone : undefined
-  const room = resolution && orderView ? orderCompensationRoom(resolution, orderView.order, saved.settings) : { bonus: 0, refund: 0 }
-  const compensationOptions = resolution ? availableCompensations(resolution, room) : []
-  const offerAfterReview = resolution?.reviewPreferences?.preferred === 'offers' ||
-    compensationOptions.includes('refund') ||
-    (resolution?.reviewPreferences?.preferred === 'callback' && Boolean(resolution.calledAt && (resolution.permitted?.delivery || resolution.permitted?.refund)))
-  const selectedCompensations = compensationOptions.filter(choice => !offerSelection || offerSelection.includes(choice))
-  const recommendedPoints = Math.min(room.bonus, resolution?.reviewPreferences?.points ?? 200)
-  const recommendedRefund = Math.min(room.refund, resolution ? reviewRefundAmount(resolution) ?? 0 : 0)
-  const invalidPoints = Boolean(customPoints) && (!Number.isInteger(Number(customPoints)) || Number(customPoints) < 1 || Number(customPoints) > room.bonus)
-  const refundValue = Number(customRefund)
-  const invalidRefund = customRefund === '' ? recommendedRefund <= 0 : (!Number.isFinite(refundValue) || refundValue <= 0 ||
-    Math.abs(refundValue * 100 - Math.round(refundValue * 100)) > 0.000001 || refundValue > room.refund)
-  const directAmountInvalid = (directCompensation === 'bonus' && invalidPoints) || (directCompensation === 'refund' && invalidRefund)
-  const redelivery = resolution?.redeliveryStatus ?? 'searching'
-  const nextStatus = resolution && (resolution.option.id === 'delivery' || resolution.redeliveryStatus) ? redeliveryStatuses[redelivery].next : undefined
-  const reviewOpen = resolution?.option.id === 'review' && !['approved', 'declined'].includes(resolution.reviewOutcome?.status ?? '')
-  const deliveryScope = resolution?.combined?.deliveryRequest
-  const deliveryItems = resolution && compensationOptions.includes('delivery') ? redeliveryItems(resolution, true) : ''
-  const reviewItems = resolution ? reviewLines(resolution).map(line => line.item).filter((item, index, list) => list.indexOf(item) === index).join(', ') : ''
+  const room = resolution && orderView ? orderCompensationRoom(resolution, orderView.order, saved.settings, true) : { bonus: 0, refund: 0 }
+  const decisionPositions = resolution && orderView && waiting ? reviewPositions(resolution, orderView.order, saved.settings) : []
+  const activeCase = orderView ? caseHandle(orderView) : ''
+  const decisionKey = (id: string) => activeCase + ':' + id
+  const decisions = decisionPositions.flatMap(position => positionDrafts[decisionKey(position.id)] ?? [])
+  const decisionError = validatePositionDecisions(decisions, decisionPositions, room)
+  const positionLabels = { bonus: 'Начислить баллы', refund: 'Вернуть деньги', delivery: 'Передать в довоз', decline: 'Отказать' }
+  const completed = resolution ? completedCompensations(resolution) : []
+  const deliveryStatus = resolution?.redeliveryStatus
+  const redelivery = deliveryStatus ?? 'searching'
+  const nextStatus = resolution && (resolution.option.id === 'delivery' || deliveryStatus) ? redeliveryStatuses[redelivery].next : undefined
+  const closedDelivery = resolution ? positionNames(resolution.combined?.deliveredLines ?? []) : ''
+  const onlyDecline = mustCall && canDeclineWithoutCalling && decisions.every(decision => decision.choice === 'decline')
   const remainingTime = deadlineTime(resolution?.dueAt) - now
   const overdue = work.filter(({ view }) => view.resolution?.dueAt && Date.parse(view.resolution.dueAt) <= now).length
   const dueSoon = work.filter(({ view }) => {
@@ -354,83 +347,46 @@ export function RestaurantApp() {
   }
 
   function act(action: Parameters<typeof api.restaurantAction>[0], detail?: string) {
-    if (!orderView || !resolution) return
-    const isCall = action === 'called' || action === 'call-missed'
+    if (!activeCase) return
+    void perform(async () => {
+      const next = await api.restaurantAction(action, detail, manager, undefined, activeCase)
+      setData(next)
+      setCaseId(activeCase)
+      setCallCaseId('')
+      setCallDetails('')
+      setClarificationOpen(false)
+      setNote('')
+    }, action === 'call-missed' ? 'Попытка звонка сохранена.' : action === 'called' ? 'Итог звонка сохранён.' : 'Обращение обновлено.')
+  }
+
+  function sendPositionDecisions() {
+    if (!activeCase || decisionError) return
     void perform(async () => {
       try {
-        const offers = action === 'offers-ready' ? selectedCompensations : undefined
-        const id = caseHandle(orderView)
-        const compensation = action === 'called' || action === 'compensate' ? directCompensation || undefined : undefined
-        const points = (action === 'approved' || compensation === 'bonus' || offers?.includes('bonus')) && customPoints ? Number(customPoints) : undefined
-        const refund = (compensation === 'refund' || offers?.includes('refund')) && customRefund ? Number(customRefund) : undefined
-        const next = await api.restaurantAction(action, detail, manager, points, id, offers, compensation, refund)
-        setCaseId(id)
+        const next = await api.resolveRestaurantPositions(activeCase, manager, decisions)
         setData(next)
-        const updatedCase = [next.current, ...next.archive].find(item => caseHandle(item) === id)?.resolution
-        if (queue === 'work' && action === 'delivery' && updatedCase && !needsRestaurantAction(updatedCase)) {
-          setQueue('open'); setFilter('Все'); setReasonFilter('')
+        setCaseId(activeCase)
+        const updated = [next.current, ...next.archive].find(item => caseHandle(item) === activeCase)?.resolution
+        if (queue === 'work' && updated && !needsRestaurantAction(updated)) {
+          setQueue(updated.redeliveryStatus && updated.redeliveryStatus !== 'delivered' ? 'open' : 'history')
+          setFilter('Все'); setReasonFilter('')
         }
-        setDirectCompensation('')
-        setCustomPoints(''); setCustomRefund('')
-        if (isCall) {
-          setCallCaseId('')
-          setCallDetails('')
-        } else {
-          setNote('')
-          setOfferSelection(undefined)
-        }
-      }
-      catch (issue) { setData(await api.restaurant()); throw issue }
-    }, action === 'call-missed' ? 'Попытка звонка сохранена. Срок ответа сохранён.'
-      : action === 'called' ? directCompensation ? 'Итог звонка и согласованная компенсация сохранены.' : 'Итог звонка сохранён. Можно продолжить работу с обращением.'
-        : orderView.synthetic ? 'Тестовое обращение обновлено.' : 'Статус обращения обновлён.')
+        setPositionDrafts(previous => Object.fromEntries(Object.entries(previous).filter(([id]) => !id.startsWith(activeCase + ':'))))
+      } catch (issue) { setData(await api.restaurant()); throw issue }
+    }, 'Решение отправлено гостю.')
   }
 
   function openCall() {
-    if (!orderView) return
+    if (!activeCase) return
     setCallDetails('')
-    setDirectCompensation('')
-    setCallCaseId(caseHandle(orderView))
+    setCallCaseId(activeCase)
     setError('')
     setNotice('')
   }
 
   function filterCases(status: string, reason: string) {
-    setFilter(status); setReasonFilter(reason); setCaseId(''); setNote(''); setCustomPoints(''); setCustomRefund(''); setCaseLimit(20)
-    setCallCaseId(''); setCallDetails('')
-    setOfferSelection(undefined); setDirectCompensation('')
-  }
-
-  function compensationSelect(label: string, placeholder: string) {
-    if (!resolution || !compensationOptions.length) return null
-    const labels = {
-      bonus: recommendedPoints + ' баллов',
-      delivery: 'Передать в довоз · ' + redeliveryItems(resolution, true),
-      refund: 'Вернуть ' + recommendedRefund + ' ₽',
-    }
-    return <label>{label}<select disabled={busy} value={directCompensation} onChange={event => setDirectCompensation(event.target.value as CompensationChoice | '')}>
-      <option value="">{placeholder}</option>
-      {compensationOptions.map(choice => <option key={choice} value={choice}>{labels[choice]}</option>)}
-    </select></label>
-  }
-
-  function compensationAmountField(choice: 'bonus' | 'refund') {
-    const bonus = choice === 'bonus'
-    const max = room[choice]
-    return <label>{bonus ? 'Изменить сумму баллов' : 'Изменить сумму компенсации, ₽'}
-      <input type="number" min={bonus ? 1 : 0.01} max={max} step={bonus ? 1 : 0.01}
-        value={bonus ? customPoints : customRefund} placeholder={bonus ? String(recommendedPoints) : recommendedRefund ? String(recommendedRefund) : 'Укажите сумму'}
-        onChange={event => (bonus ? setCustomPoints : setCustomRefund)(event.target.value)} />
-      <small>Доступно по лимиту заказа до {max} {bonus ? 'баллов' : '₽'}</small>
-    </label>
-  }
-
-  function revisionActions() {
-    return <>
-      <button className="console-secondary" disabled={busy || !note.trim()} onClick={() => act('revision-requested', note)}>Вернуть на доработку</button>
-      {resolution && canRequestClarificationPhoto(resolution) && <button className="console-secondary" disabled={busy || !note.trim()}
-        onClick={() => act('revision-photo-requested', note)}>Вернуть на доработку с запросом фото</button>}
-    </>
+    setFilter(status); setReasonFilter(reason); setCaseId(''); setCaseLimit(20)
+    setNote(''); setClarificationOpen(false); setCallCaseId(''); setCallDetails('')
   }
 
   function openQueue(next: typeof queue, status = 'Все') {
@@ -732,7 +688,7 @@ export function RestaurantApp() {
             const remaining = deadlineTime(view.resolution!.dueAt) - now
             const urgency = queue !== 'work' ? '' : remaining <= 0 ? overdueLabel(remaining) : remaining <= 3 * 60000 ? 'Срок скоро истечёт' : ''
             return <button type="button" className="case-row" aria-pressed={view === orderView} key={id} onClick={() => {
-              setCaseId(id); setNote(''); setCustomPoints(''); setCustomRefund(''); setCallCaseId(''); setCallDetails(''); setOfferSelection(undefined); setDirectCompensation('')
+              setCaseId(id); setNote(''); setClarificationOpen(false); setCallCaseId(''); setCallDetails('')
             }}>
             <strong>Заказ № {view.order.number}</strong><span>{demoStatus(view.resolution!)}</span>
             <small>{view.resolution!.reasons?.map(reasonLabel).join(', ') || view.resolution!.option.title}</small>
@@ -757,45 +713,29 @@ export function RestaurantApp() {
             {resolution.callNote && <p>Итог звонка: {resolution.callNote}</p>}
             {!!resolution.missedCallCount && <p>Попыток без ответа: {resolution.missedCallCount}</p>}
             {resolution.needsManager && <p className="console-error">Требуется подтверждение управляющего.</p>}
-            <section className={'console-network-check ' + (needsRiskReview(resolution.networkRisk) ? 'console-warning' : 'console-preview')} aria-label="Сетевая проверка">
-              <strong>Сетевая проверка · {resolution.networkRisk ? needsRiskReview(resolution.networkRisk) ? 'Есть сигналы' : 'Сигналов нет' : 'Нет данных'}</strong>
+            {needsRiskReview(resolution.networkRisk) && <section className="console-network-check console-warning" aria-label="Сетевая проверка">
+              <strong>Есть сигналы антифрода</strong>
               {resolution.networkRisk && <p>За 30 дней: компенсации в нашей сети — {resolution.networkRisk.ownCompensations}, в партнёрских сетях — {resolution.networkRisk.partnerCompensations}, подтверждённые нарушения — {resolution.networkRisk.confirmedAbuse}.</p>}
-            </section>
+            </section>}
             <dl className="console-facts">
               <div><dt>Сумма заказа</dt><dd>{orderView!.order.items.reduce((sum, item) => sum + item.price * item.quantity, 0).toLocaleString('ru-RU')} ₽</dd></div>
-              <div><dt>Причины</dt><dd>{resolution.reasons?.map(reasonLabel).join(', ') || 'Нет данных'}</dd></div>
               <div><dt>Выбор гостя</dt><dd>{resolution.option.title}</dd></div>
-              {resolution.refundReceived && <div><dt>Денежный возврат</dt><dd>{resolution.refundAmount?.toLocaleString('ru-RU')} ₽ на исходный способ оплаты</dd></div>}
-              {!!resolution.requestedDelivery?.length && <div><dt>Гость просит довезти</dt><dd>{resolution.requestedDelivery.join(', ')}</dd></div>}
-              {Boolean(resolution.combined?.summary.length) && <div><dt>Выполненные решения</dt><dd>{resolution.combined!.summary.join('; ')}</dd></div>}
-              {waiting && compensationOptions.includes('bonus') && <div><dt>Рекомендация по баллам</dt><dd>{recommendedPoints} баллов</dd></div>}
-              {waiting && compensationOptions.includes('refund') && recommendedRefund > 0 && <div><dt>Рекомендация по возврату</dt><dd>{recommendedRefund} ₽</dd></div>}
-              {timing && <div><dt>Тайминги доставки</dt><dd>Ожидание курьера {timing.waitForCourierMinutes ?? '—'} мин. · в пути {timing.inTransitMinutes ?? '—'} мин. · опоздание {timing.lateByMinutes ?? '—'} мин.</dd></div>}
+              {timing && <div><dt>Тайминги доставки</dt><dd>Ожидание курьера {timing.waitForCourierMinutes ?? '—'} мин. · в пути {timing.inTransitMinutes ?? '—'} мин. · опоздание {timing.lateByMinutes ?? 0} мин.</dd></div>}
             </dl>
-            {resolution.wholeOrder && <p>Перепутали весь заказ.</p>}
-            {!!resolution.lines.length && <ul>{resolution.lines.map(line => <li key={line.reason + line.item}>
-              {line.receivedItem ? 'Заказали: ' : ''}{line.item} · {line.quantity} шт.
-              {line.receivedItem && <div>Получили: {line.receivedItem}</div>}
-            </li>)}</ul>}
-            {resolution.redeliveryStatus && <section className="console-next-action" aria-label="Довоз">
-              <strong>{redeliveryStatuses[resolution.redeliveryStatus].title}</strong>
-              {redeliveryItems(resolution) && <p>Позиции в довозе: {redeliveryItems(resolution)}.</p>}
-            </section>}
-            {reviewOpen && resolution.combined?.review && <section className="console-next-action" aria-label="Решения по позициям">
-              <strong>{waiting ? 'Позиции, по которым нужно решение' : 'Позиции на рассмотрении'}</strong>
-              <ul>{(resolution.combined.reviewGroups ?? [{
-                ...resolution.combined.review, permitted: resolution.permitted,
-              }]).map(group => <li key={group.reasons.join(':')}>
-                <strong>{group.lines.length ? group.lines.map(line => line.item).join(', ') : group.reasons.map(reasonLabel).join(', ')}</strong>
-                <span> · {group.reasons.map(reasonLabel).join(', ')}</span>
-                {group.permitted && <div>По правилам доступны: {[
-                  group.permitted.delivery && group.lines.length > 0 && 'довоз',
-                  (group.permitted.bonus && room.bonus > 0) && 'баллы',
-                  (group.permitted.refund && room.refund > 0) && 'денежный возврат',
-                ].filter(Boolean).join(', ') || 'уточнение или решение сотрудника'}.</div>}
-              </li>)}</ul>
-              {deliveryItems && deliveryScope?.remaining && <p>В довоз уйдёт: {deliveryItems}. Отдельно нужно решить: {deliveryScope.remaining.lines.map(line => line.item).join(', ') || deliveryScope.remaining.reasons.map(reasonLabel).join(', ')}.</p>}
-            </section>}
+            {(completed.length > 0 || deliveryStatus || closedDelivery || resolution.positionDecisions?.some(item => item.choice === 'decline')) &&
+              <section className="console-next-action" aria-label="Оформленные решения">
+                <strong>Оформленные решения</strong>
+                <ul className="console-decision-results">
+                  {completed.map((entry, index) => <li key={index}><strong>{entry.positions || 'По обращению'}</strong>
+                    <span>{entry.type === 'bonus' ? entry.amount.toLocaleString('ru-RU') + ' баллов начислено' : 'Возврат ' + entry.amount.toLocaleString('ru-RU') + ' ₽ оформлен'}</span>
+                    {entry.note && <small>{entry.note}</small>}</li>)}
+                  {closedDelivery && <li><strong>{closedDelivery}</strong><span>Довезли</span></li>}
+                  {deliveryStatus && <li><strong>{redeliveryItems(resolution) || 'Довоз'}</strong><span>{redeliveryStatuses[deliveryStatus].title}</span></li>}
+                  {resolution.positionDecisions?.filter(entry => entry.choice === 'decline').map(entry => <li key={entry.id}>
+                    <strong>{entry.positions}</strong><span>Отказ</span>{entry.note && <small>{entry.note}</small>}
+                  </li>)}
+                </ul>
+              </section>}
             {resolution.comment && <p className="console-preview complaint-comment-text">{resolution.comment}</p>}
             {resolution.clarifications?.map((message, index) => <p key={index} className="console-preview">Уточнение гостя: {message}</p>)}
             {Boolean(resolution.photos?.length || resolution.clarificationPhotos?.length) && <div className="console-photos">{[...(resolution.photos ?? []), ...(resolution.clarificationPhotos ?? [])].map((photo,index) => {
@@ -803,71 +743,71 @@ export function RestaurantApp() {
                 ? <a key={index} className="console-evidence" href={photo.data} target="_blank" rel="noreferrer"><img src={photo.data} alt="Фото из обращения" loading="lazy" /></a>
                 : <a key={index} href={photo.data} download={photo.name}><img src={photo.data} alt="Фото из обращения" loading="lazy" /></a>
             })}</div>}
-            {resolution.reviewOutcome && <p>{resolution.reviewOutcome.message}</p>}
-            {callOpen && <div className="console-fields console-next-action" aria-label="Уточнение по телефону">
-              <strong>Звонок гостю</strong>
-              <p>{!import.meta.env.VITE_API_BASE_URL ? '+7 ••• •••‑42‑17 · тестовый номер'
-                : callablePhone ? <a href={'tel:' + callablePhone}>{orderView?.restaurantContactPhone}</a> : 'Номер гостя в заказе недоступен.'}</p>
-              <label>Что удалось уточнить<textarea value={callDetails} onChange={event => setCallDetails(event.target.value)} maxLength={500}
-                placeholder="Например, гость уточнил, что блюдо было пересолено" /></label>
-              {compensationSelect('Компенсация, согласованная с гостем', 'Решение ещё не согласовано')}
-              {(directCompensation === 'bonus' || directCompensation === 'refund') && compensationAmountField(directCompensation)}
+            {resolution.reviewOutcome && !resolution.positionDecisions?.length && <p>{resolution.reviewOutcome.message}</p>}
+            {canAct && <section className="console-fields console-next-action" aria-label="Решения по позициям">
+              <strong>Требуется решение</strong>
+              {resolution.requestedDelivery?.length ? <p>Гость просит довезти: {resolution.requestedDelivery.join(', ')}.</p> : null}
+              {mustCall && <p>{canDeclineWithoutCalling ? 'Для компенсации сначала зафиксируйте звонок.' : 'Сначала зафиксируйте звонок гостю.'}</p>}
+              {decisionPositions.map(position => {
+                const key = decisionKey(position.id)
+                const draft = positionDrafts[key]
+                return <fieldset className="console-position-decision" key={key} disabled={busy}>
+                  <legend>{position.positions}{position.unitPrice !== undefined && ' · ' + position.unitPrice.toLocaleString('ru-RU') + ' ₽ за шт.'}</legend>
+                  {position.reasons.length > 0 && <small>{position.reasons.map(reasonLabel).join(' · ')}</small>}
+                  <label>Решение<select value={draft?.choice ?? ''} onChange={event => {
+                    const choice = event.target.value as PositionDecision['choice'] | ''
+                    setPositionDrafts(previous => {
+                      if (!choice) return Object.fromEntries(Object.entries(previous).filter(([id]) => id !== key))
+                      const amount = choice === 'bonus' ? Math.min(position.points, room.bonus)
+                        : choice === 'refund' ? Math.min(position.refund, room.refund) : undefined
+                      return { ...previous, [key]: { id: position.id, choice, amount: amount || undefined, note: draft?.note } }
+                    })
+                  }}>
+                    <option value="">Выберите решение</option>
+                    {position.canAwardPoints && <option value="bonus" disabled={!room.bonus}>{positionLabels.bonus}</option>}
+                    {position.canRefund && <option value="refund" disabled={!room.refund}>{positionLabels.refund}</option>}
+                    {position.canDeliver && <option value="delivery">{positionLabels.delivery}</option>}
+                    <option value="decline">{positionLabels.decline}</option>
+                  </select></label>
+                  {(draft?.choice === 'bonus' || draft?.choice === 'refund') && <label>{draft.choice === 'bonus' ? 'Баллы' : 'Сумма возврата, ₽'}
+                    <input type="number" min={draft.choice === 'bonus' ? 1 : 0.01} max={room[draft.choice]} step={draft.choice === 'bonus' ? 1 : 0.01}
+                      value={draft.amount ?? ''} onChange={event => {
+                        const amount = event.target.value ? Number(event.target.value) : undefined
+                        setPositionDrafts(previous => ({ ...previous, [key]: { ...draft, amount } }))
+                      }} />
+                  </label>}
+                  {draft && <label>Комментарий для гостя · по желанию<input value={draft.note ?? ''} maxLength={500}
+                    onChange={event => {
+                      const note = event.target.value
+                      setPositionDrafts(previous => ({ ...previous, [key]: { ...draft, note } }))
+                    }} /></label>}
+                </fieldset>
+              })}
+              {decisions.length === decisionPositions.length && decisionError && <p className="console-error" role="status">{decisionError}</p>}
               <div className="console-actions">
-                <button className="console-primary" disabled={busy || !callDetails.trim() || directAmountInvalid} onClick={() => act('called', callDetails)}>
-                  {directCompensation ? 'Сохранить звонок и применить компенсацию' : 'Уточнили детали'}
-                </button>
-                <button className="console-secondary" disabled={busy} onClick={() => act('call-missed')}>Не дозвонились</button>
-                {!onlyCall && <button className="console-secondary" disabled={busy} onClick={() => { setCallCaseId(''); setCallDetails('') }}>Отмена</button>}
+                <button className="console-primary" disabled={busy || Boolean(decisionError) || (mustCall && !onlyDecline)}
+                  onClick={sendPositionDecisions}>Подтвердить и отправить решение</button>
+                {((!mustCall && canRequestReviewPhoto(resolution)) || canRequestClarificationPhoto(resolution)) &&
+                  <button className="console-secondary" disabled={busy} onClick={() => !mustCall && canRequestReviewPhoto(resolution)
+                    ? act('photo-requested') : act('revision-photo-requested', 'Прикрепите, пожалуйста, фото блюда или упаковки.')}>Запросить фото</button>}
+                <button className="console-secondary" disabled={busy} onClick={() => setClarificationOpen(open => !open)}>Уточнить</button>
+                {canCall && <button className="console-secondary" disabled={busy} onClick={openCall}>Позвонить</button>}
               </div>
-              <details>
-                <summary>Попросить гостя дополнить обращение</summary>
+              {clarificationOpen && <div className="console-fields">
                 <label>Что нужно уточнить<textarea value={note} maxLength={500} onChange={event => setNote(event.target.value)} /></label>
-                <div className="console-actions">{revisionActions()}</div>
-              </details>
-            </div>}
-            {canAct && mustCall && !callOpen && <div className="console-fields console-next-action">
-              <strong>Следующий шаг — позвонить гостю</strong>
-              <button className="console-primary" disabled={busy} onClick={openCall}>{resolution.missedCallCount ? 'Повторить звонок' : 'Позвонить гостю'}</button>
-              {manager && Boolean(resolution.networkRisk?.confirmedAbuse) && <details>
-                <summary>Отказ по подтверждённому нарушению</summary>
-                <label>Подтверждённая причина отказа<textarea value={note} onChange={event => setNote(event.target.value)} /></label>
-                <button className="console-secondary" disabled={busy || !note.trim()} onClick={() => act('risk-decline', note)}>Отказать без звонка</button>
-              </details>}
-            </div>}
-            {canAct && !mustCall && !callOpen && <div className="console-fields console-next-action">
-              <strong>{offerAfterReview ? 'Следующий шаг — подготовить варианты для гостя' : 'Следующий шаг — принять решение'}</strong>
-              <label>Комментарий к решению, запрос уточнений или причина отказа<textarea value={note} maxLength={500} onChange={event => setNote(event.target.value)} /></label>
-              {offerAfterReview && compensationOptions.length > 0 && <fieldset className="console-fields">
-                <legend>Варианты для гостя</legend>
-                {compensationOptions.map(choice => {
-                  const label = { bonus: 'Баллы', delivery: 'Довезти · ' + deliveryItems, refund: 'Денежный возврат' }[choice]
-                  return compensationOptions.length === 1 ? <span key={choice}>{label}</span>
-                    : <Toggle key={choice} label={label} checked={selectedCompensations.includes(choice)} onChange={checked =>
-                      setOfferSelection(checked ? compensationOptions.filter(option => option === choice || selectedCompensations.includes(option))
-                        : selectedCompensations.filter(option => option !== choice))} />
-                })}
-              </fieldset>}
-              {reviewItems && !deliveryItems && resolution.combined?.review && <p>Решение по компенсации для: {reviewItems}.</p>}
-              {compensationOptions.includes('bonus') && (!offerAfterReview || selectedCompensations.includes('bonus') || directCompensation === 'bonus') && compensationAmountField('bonus')}
-              {(offerAfterReview && selectedCompensations.includes('refund') || directCompensation === 'refund') && compensationAmountField('refund')}
-              <div className="console-actions">
-                {(offerAfterReview ? compensationOptions.length > 0 : compensationOptions.includes('bonus')) && <button className="console-primary"
-                  disabled={busy || (offerAfterReview ? !selectedCompensations.length || (selectedCompensations.includes('bonus') && invalidPoints) ||
-                    (selectedCompensations.includes('refund') && invalidRefund) : invalidPoints)} onClick={() => act(offerAfterReview ? 'offers-ready' : 'approved')}>
-                  {offerAfterReview ? 'Предложить компенсацию' : 'Начислить баллы'}</button>}
-                {compensationOptions.includes('delivery') && <button className="console-secondary" disabled={busy}
-                  onClick={() => act('delivery')}>Передать в довоз · {deliveryItems}</button>}
-                {revisionActions()}
-                {canRequestReviewPhoto(resolution) && <button className="console-secondary" disabled={busy} onClick={() => act('photo-requested', note)}>Запросить фото</button>}
-                {canCall && <button className="console-secondary" disabled={busy} onClick={openCall}>{resolution.missedCallCount ? 'Повторить звонок' : 'Уточнить по телефону'}</button>}
-                <button className="console-secondary" disabled={busy || !note.trim()} onClick={() => act('declined', note)}>Отказать с причиной</button>
-              </div>
-              {resolution.clarificationReceivedAt && compensationOptions.length > 0 && <div className="console-fields">
-                {compensationSelect('Прямая компенсация после уточнения', 'Выберите компенсацию')}
-                <button className="console-secondary" disabled={busy || !directCompensation || directAmountInvalid} onClick={() => act('compensate')}>Применить компенсацию</button>
+                <button className="console-secondary" disabled={busy || !note.trim()} onClick={() => act('revision-requested', note)}>Отправить уточнение</button>
               </div>}
-            </div>}
-            {nextStatus && <p>Статус довоза обновляет курьер.</p>}
+              {callOpen && <div className="console-fields" aria-label="Уточнение по телефону">
+                <strong>Звонок гостю</strong>
+                <p>{!import.meta.env.VITE_API_BASE_URL ? '+7 ••• •••‑42‑17 · тестовый номер'
+                  : callablePhone ? <a href={'tel:' + callablePhone}>{orderView?.restaurantContactPhone}</a> : 'Номер гостя в заказе недоступен.'}</p>
+                <label>Итог звонка<textarea value={callDetails} onChange={event => setCallDetails(event.target.value)} maxLength={500} /></label>
+                <div className="console-actions">
+                  <button className="console-secondary" disabled={busy || !callDetails.trim()} onClick={() => act('called', callDetails)}>Сохранить звонок</button>
+                  <button className="console-secondary" disabled={busy} onClick={() => act('call-missed')}>Не дозвонились</button>
+                </div>
+              </div>}
+            </section>}
           </>}
         </Panel>
       </div>}

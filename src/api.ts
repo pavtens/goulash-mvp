@@ -117,7 +117,19 @@ export const redeliveryStatuses: Record<RedeliveryStatus, { title: string; messa
   delayed: { title: 'Довоз задерживается', message: 'Курьер Алексей в пути. Ожидайте его в течение 15–20 минут.', next: 'delivered' },
   delivered: { title: 'Довоз доставлен', message: 'Курьер доставил выбранные позиции на адрес заказа.' },
 }
+export type CompletedCompensation = {
+  type: 'bonus' | 'refund'
+  amount: number
+  positions: string
+  insteadOfDelivery?: boolean
+  note?: string
+}
+
+export type PositionDecision = { id: string; choice: CompensationChoice | 'decline'; amount?: number; note?: string }
+export type AppliedPositionDecision = PositionDecision & { positions: string }
 export type Resolution = {
+  positionRules?: ReviewGroup[]
+  positionDecisions?: AppliedPositionDecision[]
   number: string
   option: Option
   lines: { reason: Reason; item: string; quantity: number; receivedItem?: string }[]
@@ -136,6 +148,8 @@ export type Resolution = {
     bonusPoints: number
     refundAmount: number
     deliveryLines: Resolution['lines']
+    deliveredLines?: Resolution['lines']
+    compensations?: CompletedCompensation[]
     deliveryCanSwitchToBonus?: boolean
     summary: string[]
     review?: ReviewScope
@@ -167,7 +181,7 @@ export type Resolution = {
   refundReceived?: boolean
   pilotGroup?: PilotGroup
 }
-export type ReviewGroup = { reasons: Reason[]; lines: Resolution['lines']; permitted: NonNullable<Resolution['permitted']> }
+export type ReviewGroup = { reasons: Reason[]; lines: Resolution['lines']; permitted: NonNullable<Resolution['permitted']>; points?: number; refundAmount?: number }
 export type ReviewScope = {
   reasons: Reason[]
   lines: Resolution['lines']
@@ -187,11 +201,11 @@ export function awardedPoints(resolution: Resolution): number {
 export const reviewRefundAmount = (resolution: Resolution) => resolution.combined?.review?.refundAmount ?? resolution.refundAmount
 export const reviewLines = (resolution: Resolution) => resolution.combined?.review?.lines ?? resolution.lines
 export const reviewReasons = (resolution: Resolution) => resolution.combined?.review?.reasons ?? resolution.reasons
-export function orderCompensationRoom(resolution: Resolution, order: Order, settings: RestaurantSettings) {
+export function orderCompensationRoom(resolution: Resolution, order: Order, settings: RestaurantSettings, manual = false) {
   const paidTotal = order.items.reduce((sum, item) => sum + item.price * item.quantity, 0)
   return {
-    bonus: resolution.refundReceived ? 0 : Math.max(0, settings.orderLimit - awardedPoints(resolution)),
-    refund: awardedPoints(resolution) > 0 ? 0 : Math.max(0, Math.round((Math.min(settings.refundOrderLimit, paidTotal)
+    bonus: !manual && resolution.refundReceived ? 0 : Math.max(0, settings.orderLimit - awardedPoints(resolution)),
+    refund: !manual && awardedPoints(resolution) > 0 ? 0 : Math.max(0, Math.round((Math.min(settings.refundOrderLimit, paidTotal)
       - (resolution.refundReceived ? resolution.refundAmount ?? 0 : 0)) * 100) / 100),
   }
 }
@@ -207,10 +221,38 @@ export function canRequestClarificationPhoto(resolution: Resolution) {
   const applicable = reviewReasons(resolution)
   return Boolean(applicable?.length && applicable.every(reason => !excluded.includes(reason)))
 }
-export function redeliveryItems(resolution: Resolution, forReview = false) {
+export function positionNames(lines: Resolution['lines'], wholeOrder = false) {
   const items = new Map<string, number>()
-  for (const { item, quantity } of forReview ? resolution.combined?.deliveryRequest?.lines ?? reviewLines(resolution) : resolution.combined?.deliveryLines ?? resolution.lines) items.set(item, Math.max(items.get(item) ?? 0, quantity))
-  return resolution.wholeOrder ? 'Весь заказ' : [...items].map(([name, quantity]) => quantity > 1 ? name + ' × ' + quantity : name).join(', ')
+  for (const { item, quantity } of lines) items.set(item, Math.max(items.get(item) ?? 0, quantity))
+  return wholeOrder ? 'Весь заказ' : [...items].map(([name, quantity]) => quantity > 1 ? name + ' × ' + quantity : name).join(', ')
+}
+
+export function redeliveryItems(resolution: Resolution, forReview = false) {
+  return positionNames(forReview ? resolution.combined?.deliveryRequest?.lines ?? reviewLines(resolution)
+    : resolution.combined?.deliveryLines ?? resolution.lines, resolution.wholeOrder)
+}
+
+export function completedCompensations(resolution: Resolution): CompletedCompensation[] {
+  const combined = resolution.combined
+  if (combined?.compensations) return combined.compensations
+  const lines = positionNames(reviewLines(resolution), resolution.wholeOrder)
+  const entries: CompletedCompensation[] = []
+  for (const summary of combined?.summary ?? []) {
+    const [positions, outcome] = summary.split(' — ')
+    const points = outcome?.match(/^начислили (\d+) баллов$/)?.[1]
+    const refund = outcome?.match(/^([\d.]+) ₽ к возврату$/)?.[1]
+    if (points) entries.push({ type: 'bonus', amount: Number(points), positions })
+    if (refund) entries.push({ type: 'refund', amount: Number(refund), positions })
+  }
+  const replacement = resolution.replacementBonusPaid ?? 0
+  if (replacement) entries.push({ type: 'bonus', amount: replacement, positions: combined ? '' : lines, insteadOfDelivery: true })
+  const alreadyShown = (type: CompletedCompensation['type']) => entries.reduce((sum, entry) => sum + (entry.type === type ? entry.amount : 0), 0)
+  const paidPoints = (combined?.bonusPoints ?? (resolution.option.id === 'bonus' || resolution.reviewOutcome?.status === 'approved'
+    ? replacement || resolution.reviewPreferences?.points || resolution.redeliveryMealPoints || 0 : 0)) - alreadyShown('bonus')
+  const paidRefund = Math.round(((resolution.refundReceived ? resolution.refundAmount ?? 0 : 0) - alreadyShown('refund')) * 100) / 100
+  if (paidPoints > 0) entries.push({ type: 'bonus', amount: paidPoints, positions: lines })
+  if (paidRefund > 0) entries.push({ type: 'refund', amount: paidRefund, positions: lines })
+  return entries
 }
 export function canRequestReviewPhoto(resolution: Resolution) {
   if (resolution.permitted) return resolution.permitted.requestPhoto && !resolution.reviewPhotoReceived
@@ -289,6 +331,8 @@ export const api = {
   recordPilotControl: () => request<RestaurantOverview>('restaurant/pilot-control', 'POST', {}),
   resetSampleCases: () => request<RestaurantOverview>('restaurant/reset-sample-cases', 'POST', {}),
   restoreDemoDefaults: () => request<RestaurantOverview>('restaurant/restore-defaults', 'POST', {}),
+  resolveRestaurantPositions: (caseId: string, manager: boolean, decisions: PositionDecision[]) =>
+    request<RestaurantOverview>('restaurant/action', 'POST', { action: 'resolve-positions', caseId, manager, decisions }),
   restaurantAction: (action: 'called' | 'call-missed' | 'compensate' | ReviewStatus | 'delivery' | 'redelivery' | 'sample-photo' | 'risk-decline', detail?: string, manager = false, points?: number, caseId?: string, offers?: CompensationChoice[], compensation?: CompensationChoice, refund?: number) =>
     request<RestaurantOverview>('restaurant/action', 'POST', { action, detail, manager, points, caseId, offers, compensation, refund }),
 }

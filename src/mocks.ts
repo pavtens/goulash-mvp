@@ -1,6 +1,7 @@
 import { getResponse, delay, http, HttpResponse } from 'msw'
-import { apiUrl, awardedPoints, availableCompensations, canRequestClarificationPhoto, canRequestReviewPhoto, commentReasons, incompatible, missingComplaintComment, isItemEligible, isGroupReview, isMonetaryChoice, isRevisionRequest, orderCompensationRoom, reasonLabel, reasons, redeliveryStatuses, reviewRefundAmount, sharedReviewGroups, type CompensationChoice, type CompensationSelections, type Option, type OrderView, type Ratings, type RuleTestInput, type RedeliveryStatus, type Report, type Resolution, type ReviewScope, type ReviewStatus } from './api'
+import { apiUrl, awardedPoints, availableCompensations, canRequestClarificationPhoto, canRequestReviewPhoto, commentReasons, completedCompensations, incompatible, missingComplaintComment, isItemEligible, isGroupReview, isMonetaryChoice, isRevisionRequest, orderCompensationRoom, positionNames, reasonLabel, reasons, redeliveryItems, redeliveryStatuses, reviewLines, reviewRefundAmount, sharedReviewGroups, type CompensationChoice, type CompensationSelections, type Option, type OrderView, type PositionDecision, type Ratings, type RuleTestInput, type RedeliveryStatus, type Report, type Resolution, type ReviewScope, type ReviewStatus } from './api'
 import { checkDeliveryTiming, missingItemsPoints, refundForPositions } from './restaurant-rules'
+import { reviewPositions, validatePositionDecisions } from './review-decision'
 import { callRequired, caseHandle, demoCompletedPilot, demoStatus, demoNetworkScenarios, demoPoints, demoStorageKeys, guestWaitText, importedDemoPoints, needsRestaurantAction, needsRiskReview, pilotPhase, readyPilotGroups, responseMinutes, usableChannels, initialGroups, initialSettings, normalizeSettings, restaurantPhotoInstruction, type RestaurantSettings, type RestaurantState } from './restaurant-settings'
 import { createDemoStatistics, demoEvidence, reportDate } from './demo-statistics'
 
@@ -279,6 +280,8 @@ export function updateDemoReview(status: ReviewStatus | 'submitted-photo' | 'del
         }),
         combined: combined && { ...combined, deliveryRequest: undefined, review: remaining ?? combined.review,
           reviewGroups: remaining ? combined.reviewGroups?.filter(group => group.reasons.some(reason => remaining.reasons.includes(reason))) : undefined,
+          deliveredLines: resolution.redeliveryStatus === 'delivered'
+            ? [...(combined.deliveredLines ?? []), ...combined.deliveryLines] : combined.deliveredLines,
           deliveryLines: [...(resolution.redeliveryStatus && resolution.redeliveryStatus !== 'delivered' ? combined.deliveryLines : []), ...(requested?.lines ?? combined.review?.lines ?? [])], deliveryCanSwitchToBonus: requested?.canSwitchToBonus } },
     }
     publish(updated)
@@ -298,7 +301,9 @@ export function updateDemoReview(status: ReviewStatus | 'submitted-photo' | 'del
     resolution: { ...resolution, offeredCompensations, reviewOutcome,
       reviewPreferences: status === 'approved' && resolution.reviewPreferences ? { ...resolution.reviewPreferences, points } : resolution.reviewPreferences,
       combined: status === 'approved' && combined && resolution.reviewOutcome?.status !== 'approved'
-        ? { ...combined, bonusPoints: combined.bonusPoints + points } : combined, updatedAt: new Date().toISOString(), needsManager: false,
+        ? { ...combined, bonusPoints: combined.bonusPoints + points, compensations: [
+          ...completedCompensations(resolution), { type: 'bonus', amount: points, positions: positionNames(reviewLines(resolution), resolution.wholeOrder) },
+        ] } : combined, updatedAt: new Date().toISOString(), needsManager: false,
       reviewPhotoReceived: status === 'submitted-photo' || resolution.reviewPhotoReceived },
   }
   publish(reviewed)
@@ -329,7 +334,9 @@ function claimDemoRedeliveryBonus(): Resolution | undefined {
   const combined = resolution.combined
   const updated: Resolution = {
     ...resolution, replacementBonusPaid: points, redeliveryStatus: undefined,
-    combined: combined && { ...combined, bonusPoints: combined.bonusPoints + points, deliveryLines: [], summary: [
+    combined: combined && { ...combined, bonusPoints: combined.bonusPoints + points, deliveryLines: [], compensations: [
+      ...completedCompensations(resolution), { type: 'bonus', amount: points, positions: redeliveryItems(resolution), insteadOfDelivery: true },
+    ], summary: [
       ...combined.summary.filter(value => !value.endsWith(' — довоз')), 'Вместо довоза — ' + points + ' баллов',
     ] },
     option: {
@@ -473,7 +480,7 @@ function resolutionLines(lines: Report['lines'], view: OrderView): Resolution['l
 }
 
 function combineSelections(report: Report, view: OrderView, groups: NonNullable<Option['groups']>, selections: CompensationSelections | undefined, waitForDelivery: boolean) {
-  const combined: NonNullable<Resolution['combined']> = { bonusPoints: 0, refundAmount: 0, deliveryLines: [], summary: [] }
+  const combined: NonNullable<Resolution['combined']> = { bonusPoints: 0, refundAmount: 0, deliveryLines: [], compensations: [], summary: [] }
   if (sharedReviewGroups(groups).some(group => !isGroupReview(selections?.[group.reason]))) return
   const selectedChoice = (group: (typeof groups)[number]) =>
     selections?.[group.reason] ?? (group.options.length === 1 ? group.options[0].id : undefined)
@@ -519,6 +526,9 @@ function combineSelections(report: Report, view: OrderView, groups: NonNullable<
       callbackRequested ||= choice === 'review'
       continue
     }
+    if (choice === 'bonus' || choice === 'refund') {
+      combined.compensations!.push({ type: choice, amount: choice === 'bonus' ? amounts.points : amounts.refundAmount, positions: group.items })
+    }
     const label = choice === 'delivery' ? 'довоз' : choice === 'refund' ? amounts.refundAmount + ' ₽ к возврату' : 'начислили ' + amounts.points + ' баллов'
     combined.summary.push(group.items + ' — ' + label)
   }
@@ -550,6 +560,72 @@ function combineSelections(report: Report, view: OrderView, groups: NonNullable<
   return { combined, deliveryPoints, canReplaceDelivery, review, callbackRequested, requestedDelivery }
 }
 
+function positionRuleSnapshot(report: Report, view: OrderView) {
+  const itemGroups = new Map<string, Report['lines']>()
+  for (const line of report.lines) itemGroups.set(line.itemId, [...(itemGroups.get(line.itemId) ?? []), line])
+  const entries = [...itemGroups.values()].map(lines => ({ lines, reasons: [...new Set(lines.map(line => line.reason))] }))
+  for (const reason of report.reasons) {
+    if (!report.lines.some(line => line.reason === reason)) entries.push({ lines: [], reasons: [reason] })
+  }
+  return entries.map(({ reasons, lines }) => {
+    const evaluated = decision({ ...report, reasons, lines }, view, false)
+    return { reasons, lines: resolutionLines(lines, view), permitted: evaluated.permitted, points: evaluated.points, refundAmount: evaluated.refundAmount }
+  })
+}
+
+function applyPositionDecisions(view: OrderView, decisions: PositionDecision[], settings: RestaurantSettings, manager: boolean) {
+  const resolution = view.resolution!
+  const positions = reviewPositions(resolution, view.order, settings)
+  const room = orderCompensationRoom(resolution, view.order, settings, true)
+  const error = validatePositionDecisions(decisions, positions, room)
+  if (error) return { error }
+  const bonus = decisions.reduce((sum, entry) => sum + (entry.choice === 'bonus' ? entry.amount ?? 0 : 0), 0)
+  const refund = Math.round(decisions.reduce((sum, entry) => sum + (entry.choice === 'refund' ? entry.amount ?? 0 : 0), 0) * 100) / 100
+  if (bonus > (resolution.policy?.operatorLimit ?? settings.operatorLimit) && !manager) {
+    return { error: 'Сумма выше лимита администратора. Требуется управляющий.', needsManager: true }
+  }
+
+  const applied = positions.map(position => {
+    const entry = decisions.find(decision => decision.id === position.id)!
+    return { ...entry, note: entry.note?.trim() || undefined, positions: position.positions }
+  })
+  const deliveryDecisions = applied.filter(entry => entry.choice === 'delivery')
+  const deliveryLines = positions.filter(position => deliveryDecisions.some(entry => entry.id === position.id)).flatMap(position => position.lines)
+  const previous = resolution.combined
+  const completed = completedCompensations(resolution)
+  const newCompensations = applied.flatMap(entry => entry.choice === 'bonus' || entry.choice === 'refund'
+    ? [{ type: entry.choice, amount: entry.amount!, positions: entry.positions, note: entry.note }] : [])
+  const deliveredLines = [...(previous?.deliveredLines ?? []), ...(deliveryDecisions.length && resolution.redeliveryStatus === 'delivered'
+    ? previous?.deliveryLines ?? resolution.lines : [])]
+  const currentDelivery = deliveryDecisions.length && resolution.redeliveryStatus === 'delivered' ? []
+    : previous?.deliveryLines ?? (resolution.redeliveryStatus ? resolution.lines : [])
+  const refundTotal = Math.round(((resolution.refundReceived ? resolution.refundAmount ?? 0 : 0) + refund) * 100) / 100
+  const next = {
+    ...resolution, positionDecisions: [...(resolution.positionDecisions ?? []), ...applied],
+    assignee: resolution.assignee ?? settings.operator, updatedAt: new Date().toISOString(),
+    dueAt: undefined, waitText: undefined, requestedDelivery: undefined, offeredCompensations: undefined, needsManager: false,
+    refundAmount: refundTotal || undefined, refundReceived: refundTotal > 0,
+    redeliveryStatus: deliveryDecisions.length ? 'searching' as const : resolution.redeliveryStatus,
+    redeliveryMealPoints: deliveryDecisions.length ? positions.filter(position =>
+      deliveryDecisions.some(entry => entry.id === position.id)).reduce((sum, position) => sum + position.points, 0) : resolution.redeliveryMealPoints,
+    reviewOutcome: {
+      status: applied.every(entry => entry.choice === 'decline') ? 'declined' as const : 'approved' as const,
+      message: 'Решение по обращению принято.',
+    },
+    combined: {
+      ...previous,
+      bonusPoints: (previous?.bonusPoints ?? completed.filter(entry => entry.type === 'bonus').reduce((sum, entry) => sum + entry.amount, 0)) + bonus,
+      refundAmount: refundTotal, compensations: [...completed, ...newCompensations],
+      deliveryLines: [...currentDelivery, ...deliveryLines], deliveredLines,
+      deliveryCanSwitchToBonus: deliveryDecisions.length ? positions.filter(position =>
+        deliveryDecisions.some(entry => entry.id === position.id)).every(position => position.canAwardPoints) : previous?.deliveryCanSwitchToBonus,
+      deliveryRequest: undefined, review: undefined, reviewGroups: undefined,
+      summary: previous?.summary ?? [],
+    },
+  }
+  return { next }
+}
+
 function refundOption(amount: number): Option {
   return { id: 'refund', title: 'Вернуть ' + amount + ' ₽', detail: 'Вернём сумму на исходный способ оплаты.', result: 'Оформили возврат ' + amount + ' ₽ на исходный способ оплаты.' }
 }
@@ -563,7 +639,8 @@ function applyReviewCompensation(view: OrderView, compensation: CompensationChoi
   const option = refundOption(amount)
   const next: OrderView = { ...view, resolution: { ...resolution, option: resolution.redeliveryStatus ? delivery : option,
     refundAmount: total, refundReceived: true,
-    combined: combined && { ...combined, refundAmount: total, deliveryRequest: undefined, summary: [...combined.summary, option.result] },
+    combined: combined && { ...combined, refundAmount: total, deliveryRequest: undefined, summary: [...combined.summary, option.result],
+      compensations: [...completedCompensations(resolution), { type: 'refund', amount, positions: positionNames(reviewLines(resolution), resolution.wholeOrder) }] },
     reviewOutcome: undefined, dueAt: undefined, waitText: undefined, requestedDelivery: undefined, needsManager: false, updatedAt: new Date().toISOString() } }
   publish(next)
   return next
@@ -691,6 +768,7 @@ export const handlers = [
         : dispatch ? { ...option, id: 'delivery' } : option,
       wholeOrder: report.wholeOrder,
       reasons: report.reasons,
+      ...(needsReview && { positionRules: positionRuleSnapshot(report, view) }),
       pilotGroup: readRestaurant().pilotGroups[view.pointId ?? 'central'],
       refundAmount: combined ? refundAmount || undefined : permitted.refund ? refundAmount : undefined,
       refundReceived: option.id === 'refund' || Boolean(combined?.refundAmount), combined,
@@ -921,7 +999,7 @@ export const handlers = [
     return HttpResponse.json(overview())
   }),
   http.post(apiUrl + 'restaurant/action', async ({ request }) => {
-    const { action, detail, manager, points, caseId, offers, compensation, refund } = await request.json() as { action: string; detail?: string; manager?: boolean; points?: number; refund?: number; caseId?: string; offers?: CompensationChoice[]; compensation?: CompensationChoice }
+    const { action, detail, manager, points, caseId, offers, compensation, refund, decisions } = await request.json() as { action: string; detail?: string; manager?: boolean; points?: number; refund?: number; decisions?: PositionDecision[]; caseId?: string; offers?: CompensationChoice[]; compensation?: CompensationChoice }
     const { current, archive, state } = overview()
     const view = !caseId || caseHandle(current) === caseId ? current : archive.find(item => caseHandle(item) === caseId)
     if (!view?.resolution) return invalid('Обращение больше не доступно. Выберите его заново в очереди.')
@@ -938,6 +1016,20 @@ export const handlers = [
     }
     const resolution = view.resolution
     const settings = { ...readRestaurant().settings, ...resolution.policy }
+    if (action === 'resolve-positions') {
+      if (!Array.isArray(decisions) || decisions.some(decision => !decision || typeof decision.id !== 'string')) return invalid('Выберите решения по позициям.')
+      const mayDeclineWithoutCalling = manager && resolution.networkRisk?.confirmedAbuse && decisions.every(decision => decision.choice === 'decline')
+      if (!needsRestaurantAction(resolution) || (resolution.needsManager && !manager) || (callRequired(resolution) && !mayDeclineWithoutCalling)) {
+        return invalid('Сначала завершите необходимое действие по обращению.')
+      }
+      const result = applyPositionDecisions(view, decisions, state.settings, Boolean(manager))
+      if (!result.next) {
+        if (result.needsManager) publish({ ...view, resolution: { ...resolution, needsManager: true } })
+        return invalid(result.error ?? 'Не удалось сохранить решение.')
+      }
+      publish({ ...view, resolution: result.next })
+      return HttpResponse.json(overview())
+    }
     const room = orderCompensationRoom(resolution, view.order, state.settings)
     const allowedOffers = availableCompensations(resolution, room)
     const issuesBonus = action === 'approved' || compensation === 'bonus' || (action === 'offers-ready' && (Array.isArray(offers) ? offers : allowedOffers).includes('bonus'))
